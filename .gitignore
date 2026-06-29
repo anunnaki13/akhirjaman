@@ -1,0 +1,8 @@
+venv/
+__pycache__/
+*.pyc
+keys_config.json
+static/*
+!static/.gitkeep
+temp_raw_clip_*.mp4
+.git/

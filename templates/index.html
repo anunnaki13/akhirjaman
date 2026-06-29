@@ -1,0 +1,1084 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI Auto Clipper Studio</title>
+    <!-- Google Fonts Outfit -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700;800&family=Space+Grotesk:wght@400;500;700&display=swap" rel="stylesheet">
+    
+    <style>
+        :root {
+            --bg-base: #0a0b14;
+            --purple-glow: rgba(138, 43, 226, 0.15);
+            --blue-glow: rgba(30, 144, 255, 0.15);
+            --primary: #8a2be2;
+            --primary-light: #a04ef6;
+            --secondary: #00d2ff;
+            --text-main: #f5f6fa;
+            --text-muted: #8b92b5;
+            --panel-bg: rgba(25, 27, 49, 0.55);
+            --panel-border: rgba(255, 255, 255, 0.08);
+            --success: #00ff87;
+            --warning: #ffb800;
+            --danger: #ff4757;
+        }
+
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+        }
+
+        body {
+            font-family: 'Outfit', sans-serif;
+            background-color: var(--bg-base);
+            color: var(--text-main);
+            overflow-x: hidden;
+            min-height: 100vh;
+            background-image: 
+                radial-gradient(circle at 10% 20%, var(--purple-glow) 0%, transparent 40%),
+                radial-gradient(circle at 90% 80%, var(--blue-glow) 0%, transparent 40%);
+            background-attachment: fixed;
+        }
+
+        header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 24px 8%;
+            border-bottom: 1px solid var(--panel-border);
+            backdrop-filter: blur(12px);
+            position: sticky;
+            top: 0;
+            z-index: 100;
+            background: rgba(10, 11, 20, 0.7);
+        }
+
+        .logo-container {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+        }
+
+        .logo-icon {
+            width: 40px;
+            height: 40px;
+            background: linear-gradient(135deg, var(--primary), var(--secondary));
+            border-radius: 12px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-weight: 800;
+            font-size: 20px;
+            box-shadow: 0 0 20px rgba(138, 43, 226, 0.4);
+            font-family: 'Space Grotesk', sans-serif;
+        }
+
+        .logo-text {
+            font-size: 22px;
+            font-weight: 700;
+            letter-spacing: -0.5px;
+            background: linear-gradient(to right, #fff, #b8c0ff);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            font-family: 'Space Grotesk', sans-serif;
+        }
+
+        main {
+            max-width: 1200px;
+            margin: 40px auto;
+            padding: 0 24px;
+        }
+
+        .hero {
+            text-align: center;
+            margin-bottom: 48px;
+        }
+
+        .hero h1 {
+            font-size: 48px;
+            font-weight: 800;
+            margin-bottom: 16px;
+            letter-spacing: -1px;
+            line-height: 1.2;
+        }
+
+        .hero h1 span {
+            background: linear-gradient(135deg, var(--primary-light), var(--secondary));
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+
+        .hero p {
+            font-size: 18px;
+            color: var(--text-muted);
+            max-width: 600px;
+            margin: 0 auto;
+        }
+
+        .glass-panel {
+            background: var(--panel-bg);
+            border: 1px solid var(--panel-border);
+            backdrop-filter: blur(16px);
+            border-radius: 24px;
+            padding: 32px;
+            box-shadow: 0 15px 35px rgba(0, 0, 0, 0.3);
+            margin-bottom: 32px;
+            transition: all 0.3s cubic-bezier(0.25, 0.8, 0.25, 1);
+        }
+
+        .form-section-title {
+            font-size: 18px;
+            font-weight: 600;
+            margin-bottom: 20px;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+            padding-bottom: 10px;
+        }
+
+        .form-section-title svg {
+            color: var(--secondary);
+        }
+
+        .grid-2 {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 24px;
+        }
+
+        .grid-3 {
+            display: grid;
+            grid-template-columns: 1fr 1fr 1fr;
+            gap: 24px;
+        }
+
+        @media (max-width: 768px) {
+            .grid-2, .grid-3 {
+                grid-template-columns: 1fr;
+            }
+        }
+
+        .form-group {
+            margin-bottom: 20px;
+            position: relative;
+        }
+
+        .form-group label {
+            display: block;
+            font-size: 14px;
+            font-weight: 500;
+            color: var(--text-muted);
+            margin-bottom: 8px;
+        }
+
+        .input-wrapper {
+            position: relative;
+        }
+
+        .form-group input, .form-group select, .form-group textarea {
+            width: 100%;
+            background: rgba(10, 11, 20, 0.6);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            border-radius: 12px;
+            padding: 14px 16px;
+            color: #fff;
+            font-size: 15px;
+            transition: all 0.25s ease;
+            font-family: inherit;
+        }
+
+        .form-group input:focus, .form-group select:focus, .form-group textarea:focus {
+            outline: none;
+            border-color: var(--primary-light);
+            box-shadow: 0 0 12px rgba(138, 43, 226, 0.25);
+            background: rgba(10, 11, 20, 0.8);
+        }
+
+        .btn {
+            background: linear-gradient(135deg, var(--primary), var(--primary-light));
+            color: #fff;
+            border: none;
+            border-radius: 12px;
+            padding: 16px 28px;
+            font-size: 16px;
+            font-weight: 600;
+            cursor: pointer;
+            transition: all 0.3s ease;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 10px;
+            width: 100%;
+            box-shadow: 0 5px 15px rgba(138, 43, 226, 0.3);
+        }
+
+        .btn:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 8px 25px rgba(138, 43, 226, 0.5);
+        }
+
+        .btn:active {
+            transform: translateY(1px);
+        }
+
+        .btn-outline {
+            background: transparent;
+            border: 1px solid rgba(255, 255, 255, 0.15);
+            box-shadow: none;
+        }
+
+        .btn-outline:hover {
+            background: rgba(255, 255, 255, 0.05);
+            border-color: rgba(255, 255, 255, 0.3);
+            box-shadow: none;
+            transform: none;
+        }
+
+        /* Terminal Logging Panel */
+        .terminal-panel {
+            background: #06070d;
+            border: 1px solid rgba(255, 255, 255, 0.05);
+            border-radius: 16px;
+            padding: 20px;
+            font-family: 'Space Grotesk', monospace;
+            font-size: 13px;
+            color: #33ff33;
+            max-height: 250px;
+            overflow-y: auto;
+            margin-top: 24px;
+            box-shadow: inset 0 0 10px rgba(0, 0, 0, 0.8);
+            display: none;
+        }
+
+        .terminal-line {
+            margin-bottom: 6px;
+            line-height: 1.4;
+            display: flex;
+            gap: 8px;
+        }
+
+        .terminal-line .timestamp {
+            color: var(--text-muted);
+            user-select: none;
+        }
+
+        .terminal-line .info {
+            color: var(--secondary);
+        }
+
+        /* Progress Circle */
+        .progress-container {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            margin: 30px 0;
+            display: none;
+        }
+
+        .progress-bar-wrapper {
+            width: 100%;
+            height: 8px;
+            background: rgba(255, 255, 255, 0.05);
+            border-radius: 4px;
+            overflow: hidden;
+            margin-bottom: 12px;
+        }
+
+        .progress-bar-fill {
+            height: 100%;
+            width: 0%;
+            background: linear-gradient(90deg, var(--primary), var(--secondary));
+            border-radius: 4px;
+            transition: width 0.4s ease;
+        }
+
+        .progress-text {
+            font-size: 16px;
+            font-weight: 500;
+            color: #fff;
+            margin-bottom: 4px;
+        }
+
+        .status-badge {
+            font-size: 12px;
+            text-transform: uppercase;
+            letter-spacing: 1px;
+            padding: 4px 10px;
+            border-radius: 20px;
+            background: rgba(0, 210, 255, 0.1);
+            color: var(--secondary);
+            font-weight: 600;
+        }
+
+        /* Results Grid */
+        .results-section {
+            margin-top: 48px;
+            display: none;
+        }
+
+        .results-title {
+            font-size: 28px;
+            font-weight: 700;
+            margin-bottom: 24px;
+            text-align: center;
+            letter-spacing: -0.5px;
+        }
+
+        .clips-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+            gap: 32px;
+        }
+
+        .clip-card {
+            background: var(--panel-bg);
+            border: 1px solid var(--panel-border);
+            border-radius: 20px;
+            overflow: hidden;
+            display: flex;
+            flex-direction: column;
+            box-shadow: 0 10px 25px rgba(0, 0, 0, 0.2);
+            transition: transform 0.3s ease, box-shadow 0.3s ease;
+        }
+
+        .clip-card:hover {
+            transform: translateY(-5px);
+            box-shadow: 0 15px 35px rgba(138, 43, 226, 0.2);
+            border-color: rgba(138, 43, 226, 0.2);
+        }
+
+        .video-container {
+            width: 100%;
+            aspect-ratio: 9/16;
+            background: #000;
+            position: relative;
+        }
+
+        .video-container video {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+        }
+
+        .virality-badge {
+            position: absolute;
+            top: 16px;
+            right: 16px;
+            background: rgba(10, 11, 20, 0.85);
+            border: 1px solid var(--success);
+            padding: 6px 12px;
+            border-radius: 30px;
+            font-weight: 700;
+            font-size: 14px;
+            color: var(--success);
+            display: flex;
+            align-items: center;
+            gap: 4px;
+            backdrop-filter: blur(8px);
+        }
+
+        .clip-info {
+            padding: 24px;
+            display: flex;
+            flex-direction: column;
+            flex-grow: 1;
+        }
+
+        .clip-meta {
+            display: flex;
+            justify-content: space-between;
+            font-size: 13px;
+            color: var(--text-muted);
+            margin-bottom: 12px;
+        }
+
+        .clip-meta .time {
+            color: var(--secondary);
+            font-weight: 600;
+        }
+
+        .clip-title {
+            font-size: 18px;
+            font-weight: 700;
+            margin-bottom: 12px;
+            line-height: 1.3;
+        }
+
+        .clip-desc {
+            font-size: 14px;
+            color: var(--text-muted);
+            margin-bottom: 16px;
+            line-height: 1.5;
+        }
+
+        .expandable-section {
+            border-top: 1px solid rgba(255, 255, 255, 0.05);
+            padding-top: 12px;
+            margin-top: auto;
+        }
+
+        .expand-trigger {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            cursor: pointer;
+            font-size: 13px;
+            font-weight: 600;
+            color: var(--text-muted);
+            padding: 8px 0;
+            user-select: none;
+        }
+
+        .expand-trigger:hover {
+            color: var(--text-main);
+        }
+
+        .expand-content {
+            display: none;
+            padding-top: 8px;
+            font-size: 13px;
+            line-height: 1.5;
+        }
+
+        .textarea-copy {
+            width: 100%;
+            background: rgba(10, 11, 20, 0.6);
+            border: 1px solid rgba(255, 255, 255, 0.05);
+            border-radius: 8px;
+            padding: 10px;
+            color: var(--text-main);
+            font-family: inherit;
+            resize: none;
+            margin-bottom: 8px;
+            height: 80px;
+        }
+
+        .btn-copy {
+            padding: 6px 12px;
+            font-size: 11px;
+            border-radius: 6px;
+            width: fit-content;
+            margin-bottom: 12px;
+        }
+
+        .btn-download {
+            margin-top: 16px;
+            padding: 12px 20px;
+            font-size: 14px;
+        }
+
+        .hidden {
+            display: none !important;
+        }
+    </style>
+</head>
+<body>
+
+    <header>
+        <div class="logo-container">
+            <div class="logo-icon">⚡</div>
+            <div class="logo-text">AI Auto Clipper</div>
+        </div>
+        <div class="status-badge" id="server-status">SYSTEMS ONLINE</div>
+    </header>
+
+    <main>
+        <div class="hero">
+            <h1>Automate Your <span>Short Video</span> Creation</h1>
+            <p>Paste any YouTube link, and our AI will cut, analyze, reframe, track faces, and overlay voiceover hooks using Gemini 1.5 Pro and ElevenLabs.</p>
+        </div>
+
+        <div class="glass-panel">
+            <div class="form-section-title">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+                API & YouTube Configuration
+            </div>
+            
+            <div class="form-group">
+                <label for="youtube-url">YouTube Video URL</label>
+                <input type="text" id="youtube-url" placeholder="https://www.youtube.com/watch?v=..." required>
+            </div>
+
+            <div class="grid-2">
+                <div class="form-group">
+                    <label for="openrouter-key">OpenRouter API Key <span style="color:var(--secondary);font-size:12px">(Optional if Gemini Key is set)</span></label>
+                    <input type="password" id="openrouter-key" placeholder="sk-or-v1-...">
+                </div>
+                <div class="form-group">
+                    <label for="groq-key">Groq API Key <span style="color:var(--secondary);font-size:12px">(Free — Whisper transcription)</span></label>
+                    <input type="password" id="groq-key" placeholder="gsk_..." required>
+                </div>
+            </div>
+            <div class="grid-2">
+                <div class="form-group">
+                    <label for="gemini-key">Gemini API Key <span style="color:var(--secondary);font-size:12px">(Optional if OpenRouter Key set)</span></label>
+                    <input type="password" id="gemini-key" placeholder="AIza...">
+                </div>
+                <div class="form-group">
+                    <label for="elevenlabs-key">ElevenLabs API Key <span style="color:var(--secondary);font-size:12px">(for ElevenLabs TTS)</span></label>
+                    <input type="password" id="elevenlabs-key" placeholder="fc8ffabb...">
+                </div>
+            </div>
+
+            <details style="margin-bottom: 20px; cursor: pointer; background: rgba(255, 255, 255, 0.02); border: 1px solid rgba(255, 255, 255, 0.05); border-radius: 12px; padding: 12px 16px;">
+                <summary style="font-size: 14px; font-weight: 600; color: var(--secondary); outline: none;">
+                    ⚙️ Bypass YouTube block (Sign in / Bot Check) using Cookies
+                </summary>
+                <div class="form-group" style="margin-top: 12px; margin-bottom: 0;">
+                    <label for="youtube-cookies">YouTube Cookies (Netscape format) <span style="color:var(--text-muted);font-size:12px">(Optional, export using browser extensions like "Get cookies.txt LOCALLY")</span></label>
+                    <textarea id="youtube-cookies" placeholder="# Netscape HTTP Cookie File&#10;# http://curl.haxx.se/rfc/cookie_spec.html&#10;.youtube.com	TRUE	/	TRUE	0	__Secure-3PAPISID	...&#10;(Paste the Netscape cookies file contents here)" style="height: 120px; font-family: monospace; font-size: 12px; resize: vertical;"></textarea>
+                </div>
+            </details>
+
+            <div class="grid-3">
+                <div class="form-group">
+                    <label for="language">Language Output</label>
+                    <select id="language">
+                        <option value="id" selected>🇮🇩 Indonesia</option>
+                        <option value="en">🇬🇧 English</option>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label for="tts-engine">TTS Voice Engine</label>
+                    <select id="tts-engine">
+                        <option value="gemini">Gemini TTS (Free Google API)</option>
+                        <option value="edge">Edge TTS (Free Microsoft — No API Key)</option>
+                        <option value="elevenlabs">ElevenLabs TTS (Paid API)</option>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label for="voice-id">Voice Model</label>
+                    <select id="voice-id">
+                        <option value="kore">Kore (Firm, Female) ⭐</option>
+                        <option value="aoede">Aoede (Breezy, Female)</option>
+                        <option value="leda">Leda (Youthful, Female)</option>
+                        <option value="puck">Puck (Upbeat, Male)</option>
+                        <option value="charon">Charon (Informative, Male)</option>
+                        <option value="fenrir">Fenrir (Excitable, Male)</option>
+                    </select>
+                </div>
+            </div>
+
+            <div style="margin-bottom: 20px;">
+                <button class="btn" id="btn-submit">
+                    <span>⚡ Generate AI Clips</span>
+                </button>
+            </div>
+
+            <!-- Progress Bar -->
+            <div class="progress-container" id="progress-container">
+                <div class="progress-text" id="progress-state">Initializing...</div>
+                <div class="progress-bar-wrapper">
+                    <div class="progress-bar-fill" id="progress-fill"></div>
+                </div>
+                <div class="status-badge" id="progress-percent">0%</div>
+                <button class="btn btn-outline" id="btn-cancel" style="margin-top: 16px; background: rgba(255, 71, 87, 0.12); border-color: var(--danger); color: var(--danger); font-size: 14px; padding: 10px 20px; width: auto; transition: all 0.2s ease;">
+                    <span>🛑 Cancel Job</span>
+                </button>
+            </div>
+
+            <!-- Real-time logs -->
+            <div class="terminal-panel" id="terminal-log">
+                <div class="terminal-line"><span class="timestamp">[00:00:00]</span><span class="info">Ready to process. Waiting for input...</span></div>
+            </div>
+        </div>
+
+        <!-- Selection Panel (Shown when state is WaitingForSelection) -->
+        <div class="selection-section" id="selection-section" style="display: none; background: rgba(255, 255, 255, 0.02); border: 1px solid rgba(255, 255, 255, 0.05); border-radius: 16px; padding: 24px; margin-bottom: 30px;">
+            <h2 style="font-size: 20px; font-weight: 700; color: #fff; margin-bottom: 8px;">🎬 Select Highlights to Render</h2>
+            <p style="color: var(--text-muted); font-size: 14px; margin-bottom: 20px;">AI has identified up to 10 viral highlight candidates from the video transcript. Check the boxes next to the clips you want to reframe, burn subtitles on, and render into 9:16 Shorts.</p>
+            
+            <div class="candidates-list" id="candidates-list" style="display: flex; flex-direction: column; gap: 16px; margin-bottom: 24px;">
+                <!-- Candidate items populated dynamically here -->
+            </div>
+
+            <div style="display: flex; gap: 16px; justify-content: flex-end; align-items: center; flex-wrap: wrap;">
+                <button class="btn btn-outline" id="btn-select-all" style="width: auto; padding: 10px 20px; font-size: 14px;">Select All</button>
+                <button class="btn" id="btn-render-selected" style="width: auto; padding: 10px 24px; font-size: 14px; background: var(--secondary); color: #000;">Render Selected Clips</button>
+            </div>
+        </div>
+
+        <!-- Generated Clips Output -->
+        <div class="results-section" id="results-section">
+            <h2 class="results-title">🎥 Your Rendered AI Shorts</h2>
+            <div class="clips-grid" id="clips-grid">
+                <!-- Cards dynamically populated here -->
+            </div>
+        </div>
+    </main>
+
+    <script>
+        const btnSubmit = document.getElementById('btn-submit');
+        const btnCancel = document.getElementById('btn-cancel');
+        const youtubeUrlInput = document.getElementById('youtube-url');
+        const openrouterKeyInput = document.getElementById('openrouter-key');
+        const groqKeyInput = document.getElementById('groq-key');
+        const geminiKeyInput = document.getElementById('gemini-key');
+        const elevenlabsKeyInput = document.getElementById('elevenlabs-key');
+        const ttsEngineSelect = document.getElementById('tts-engine');
+        const youtubeCookiesInput = document.getElementById('youtube-cookies');
+        const voiceIdSelect = document.getElementById('voice-id');
+        const languageSelect = document.getElementById('language');
+        const progressContainer = document.getElementById('progress-container');
+        const progressState = document.getElementById('progress-state');
+        const progressFill = document.getElementById('progress-fill');
+        const progressPercent = document.getElementById('progress-percent');
+        const terminalLog = document.getElementById('terminal-log');
+        const resultsSection = document.getElementById('results-section');
+        const clipsGrid = document.getElementById('clips-grid');
+        const selectionSection = document.getElementById('selection-section');
+        const candidatesList = document.getElementById('candidates-list');
+        const btnSelectAll = document.getElementById('btn-select-all');
+        const btnRenderSelected = document.getElementById('btn-render-selected');
+        let activeTaskId = null;
+
+        const geminiVoices = [
+            { value: "kore", text: "Kore (Firm, Female) ⭐" },
+            { value: "aoede", text: "Aoede (Breezy, Female)" },
+            { value: "leda", text: "Leda (Youthful, Female)" },
+            { value: "puck", text: "Puck (Upbeat, Male)" },
+            { value: "charon", text: "Charon (Informative, Male)" },
+            { value: "fenrir", text: "Fenrir (Excitable, Male)" }
+        ];
+
+        const elevenVoices = [
+            { value: "pNInz6obpgDQGcFmaJgB", text: "Adam (Dominant, Firm, Male)" },
+            { value: "EXAVITQu4vr4xnSDxMaL", text: "Sarah (Mature, Reassuring, Female)" },
+            { value: "IKne3meq5aSn9XLyUdCD", text: "Charlie (Deep, Energetic, Male)" },
+            { value: "JBFqnCBsd6RMkjVDRZzb", text: "George (Warm Storyteller, Male)" },
+            { value: "TX3LPaxmHKxFdv7VOQHJ", text: "Liam (Energetic Creator, Male)" },
+            { value: "Xb7hH8MSUJpSbSDYk0k2", text: "Alice (Clear Educator, Female)" },
+            { value: "hpp4J3VqNfWAUOO0d1Us", text: "Bella (Professional, Warm, Female)" },
+            { value: "nPczCjzI2devNBz1zQrb", text: "Brian (Deep, Resonant, Male)" },
+            { value: "pFZP5JQG7iQjIQuC4Bku", text: "Lily (Velvety Actress, Female)" },
+            { value: "XrExE9yKIg1WjnnlVkGX", text: "Matilda (Professional, Female)" }
+        ];
+
+        const edgeVoices = [
+            { value: "id-ID-ArdiNeural", text: "Ardi (Indonesian Male) 🇮🇩" },
+            { value: "id-ID-GadisNeural", text: "Gadis (Indonesian Female) 🇮🇩" },
+            { value: "en-US-AndrewNeural", text: "Andrew (English US Male) 🇺🇸" },
+            { value: "en-US-EmmaNeural", text: "Emma (English US Female) 🇺🇸" },
+            { value: "en-GB-RyanNeural", text: "Ryan (English UK Male) 🇬🇧" },
+            { value: "en-US-BrianNeural", text: "Brian (English US Deep Male) 🇺🇸" }
+        ];
+
+        function updateVoices() {
+            const engine = ttsEngineSelect.value;
+            let voices = geminiVoices;
+            if (engine === 'elevenlabs') {
+                voices = elevenVoices;
+            } else if (engine === 'edge') {
+                voices = edgeVoices;
+            }
+            const currentVal = voiceIdSelect.value;
+            
+            voiceIdSelect.innerHTML = '';
+            voices.forEach(v => {
+                const opt = document.createElement('option');
+                opt.value = v.value;
+                opt.textContent = v.text;
+                voiceIdSelect.appendChild(opt);
+            });
+            
+            if (voices.some(v => v.value === currentVal)) {
+                voiceIdSelect.value = currentVal;
+            }
+        }
+
+        ttsEngineSelect.addEventListener('change', updateVoices);
+
+        // Load saved keys on load
+        async function fetchSavedKeys() {
+            try {
+                const res = await fetch('/keys');
+                if (res.ok) {
+                    const data = await res.json();
+                    if (data.openrouter_api_key) openrouterKeyInput.value = data.openrouter_api_key;
+                    if (data.groq_api_key) groqKeyInput.value = data.groq_api_key;
+                    if (data.gemini_api_key) geminiKeyInput.value = data.gemini_api_key;
+                    if (data.elevenlabs_api_key) elevenlabsKeyInput.value = data.elevenlabs_api_key;
+                    if (data.youtube_cookies) youtubeCookiesInput.value = data.youtube_cookies;
+                    if (data.language) languageSelect.value = data.language;
+                    if (data.tts_engine) ttsEngineSelect.value = data.tts_engine;
+                    updateVoices();
+                    if (data.voice_id) voiceIdSelect.value = data.voice_id;
+                }
+            } catch (err) {
+                console.error("Failed to fetch keys", err);
+            }
+        }
+        fetchSavedKeys();
+
+        function addLog(message) {
+            const time = new Date().toLocaleTimeString();
+            const logLine = document.createElement('div');
+            logLine.className = 'terminal-line';
+            logLine.innerHTML = `<span class="timestamp">[${time}]</span><span>${escapeHtml(message)}</span>`;
+            terminalLog.appendChild(logLine);
+            terminalLog.scrollTop = terminalLog.scrollHeight;
+        }
+
+        function escapeHtml(text) {
+            return text
+                .replace(/&/g, "&amp;")
+                .replace(/</g, "&lt;")
+                .replace(/>/g, "&gt;")
+                .replace(/"/g, "&quot;")
+                .replace(/'/g, "&#039;");
+        }
+
+        btnSubmit.addEventListener('click', async () => {
+            const url = youtubeUrlInput.value.trim();
+            const orKey = openrouterKeyInput.value.trim();
+            const groqKey = groqKeyInput.value.trim();
+            const geminiKey = geminiKeyInput.value.trim();
+            const elKey = elevenlabsKeyInput.value.trim();
+            const engine = ttsEngineSelect.value;
+            const cookiesText = youtubeCookiesInput.value.trim();
+            const voice = voiceIdSelect.value;
+            const lang = languageSelect.value;
+
+            if (!url) {
+                alert("Please enter a YouTube video URL.");
+                return;
+            }
+            if (!orKey && !geminiKey) {
+                alert("Please enter either an OpenRouter API Key or a Gemini API Key.");
+                return;
+            }
+            if (!groqKey) {
+                alert("Please enter your Groq API Key (free at console.groq.com).");
+                return;
+            }
+            if (engine === 'elevenlabs' && !elKey) {
+                alert("Please enter your ElevenLabs API Key to use ElevenLabs TTS.");
+                return;
+            }
+            if (engine === 'gemini' && !geminiKey) {
+                alert("Please enter your Gemini API Key to use Gemini TTS.");
+                return;
+            }
+
+            btnSubmit.disabled = true;
+            btnSubmit.innerHTML = "<span>⏳ Processing...</span>";
+            progressContainer.style.display = 'flex';
+            terminalLog.style.display = 'block';
+            resultsSection.style.display = 'none';
+            clipsGrid.innerHTML = '';
+            
+            terminalLog.innerHTML = '';
+            addLog("Job submitted to server...");
+
+            try {
+                const res = await fetch('/generate', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        youtube_url: url,
+                        openrouter_api_key: orKey,
+                        groq_api_key: groqKey,
+                        gemini_api_key: geminiKey,
+                        elevenlabs_api_key: elKey,
+                        youtube_cookies: cookiesText,
+                        tts_engine: engine,
+                        voice_id: voice,
+                        language: lang
+                    })
+                });
+
+                if (!res.ok) {
+                    throw new Error("Server rejected job creation: " + res.statusText);
+                }
+
+                const data = await res.json();
+                const taskId = data.task_id;
+                activeTaskId = taskId;
+                addLog(`Job started on server. Tracking Task ID: ${taskId}`);
+                
+                // Open SSE Connection
+                trackProgress(taskId);
+
+            } catch (err) {
+                addLog("Error: " + err.message);
+                btnSubmit.disabled = false;
+                btnSubmit.innerHTML = "<span>⚡ Generate AI Clips</span>";
+            }
+        });
+
+        btnCancel.addEventListener('click', async () => {
+            if (!activeTaskId) return;
+            btnCancel.disabled = true;
+            btnCancel.innerHTML = "<span>⏳ Cancelling...</span>";
+            addLog("Sending cancel request...");
+            try {
+                const res = await fetch(`/cancel/${activeTaskId}`, { method: 'POST' });
+                if (res.ok) {
+                    addLog("Cancel request received by server.");
+                } else {
+                    addLog("Failed to cancel job on server.");
+                    btnCancel.disabled = false;
+                    btnCancel.innerHTML = "<span>🛑 Cancel Job</span>";
+                }
+            } catch (err) {
+                addLog("Error requesting cancel: " + err.message);
+                btnCancel.disabled = false;
+                btnCancel.innerHTML = "<span>🛑 Cancel Job</span>";
+            }
+        });
+
+        function trackProgress(taskId) {
+            const eventSource = new EventSource(`/status/${taskId}`);
+            
+            eventSource.onmessage = (event) => {
+                const data = JSON.parse(event.data);
+                
+                progressState.innerText = data.status;
+                progressFill.style.width = `${data.progress}%`;
+                progressPercent.innerText = `${data.progress}%`;
+                
+                if (data.log) {
+                    addLog(data.log);
+                }
+                
+                if (data.status === "WaitingForSelection") {
+                    eventSource.close();
+                    btnRenderSelected.disabled = false;
+                    btnRenderSelected.textContent = "Render Selected Clips";
+                    displayCandidates(taskId, data.candidates);
+                } else if (data.status === "Completed") {
+                    addLog("All tasks completed! Rendering clips...");
+                    eventSource.close();
+                    displayClips(data.results);
+                    resetSubmitButton();
+                } else if (data.status === "Failed") {
+                    addLog("Task failed. Please check logs.");
+                    eventSource.close();
+                    resetSubmitButton();
+                } else if (data.status === "Cancelled") {
+                    addLog("Task was cancelled by the user.");
+                    eventSource.close();
+                    resetSubmitButton();
+                }
+            };
+
+            eventSource.onerror = (err) => {
+                console.error("SSE connection error", err);
+                eventSource.close();
+                addLog("Lost connection to server status feed.");
+                resetSubmitButton();
+            };
+        }
+
+        function resetSubmitButton() {
+            btnSubmit.disabled = false;
+            btnSubmit.innerHTML = "<span>⚡ Generate AI Clips</span>";
+            btnCancel.disabled = false;
+            btnCancel.innerHTML = "<span>🛑 Cancel Job</span>";
+            selectionSection.style.display = 'none';
+            activeTaskId = null;
+        }
+
+        function displayCandidates(taskId, candidates) {
+            candidatesList.innerHTML = '';
+            if (!candidates || candidates.length === 0) {
+                addLog("Error: AI did not return any highlight candidates.");
+                resetSubmitButton();
+                return;
+            }
+
+            candidates.forEach((c, idx) => {
+                const card = document.createElement('div');
+                card.className = 'candidate-card';
+                card.style.cssText = "display: flex; align-items: flex-start; gap: 16px; background: rgba(255, 255, 255, 0.01); border: 1px solid rgba(255, 255, 255, 0.03); border-radius: 12px; padding: 16px; transition: all 0.2s ease; cursor: pointer; margin-bottom: 8px;";
+                
+                card.innerHTML = `
+                    <div style="margin-top: 4px;">
+                        <input type="checkbox" class="candidate-checkbox" value="${idx}" style="width: 20px; height: 20px; cursor: pointer; accent-color: var(--secondary);">
+                    </div>
+                    <div style="flex-grow: 1;">
+                        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 6px;">
+                            <span style="font-size: 16px; font-weight: 600; color: #fff;">${idx + 1}. ${escapeHtml(c.title)}</span>
+                            <div style="display: flex; gap: 8px;">
+                                <span class="status-badge" style="background: rgba(255, 230, 0, 0.1); color: var(--secondary); border: 1px solid rgba(255, 230, 0, 0.2); font-size: 11px;">⏱️ ${c.start_time} - ${c.end_time}</span>
+                                <span class="status-badge" style="background: rgba(0, 255, 128, 0.1); color: #00FF80; border: 1px solid rgba(0, 255, 128, 0.2); font-size: 11px;">🔥 Score: ${c.virality_score}%</span>
+                            </div>
+                        </div>
+                        <p style="font-size: 13px; color: var(--text-muted); margin-bottom: 8px;"><strong>Reason for Virality:</strong> ${escapeHtml(c.description)}</p>
+                        <div style="background: rgba(255, 255, 255, 0.015); border-left: 3px solid var(--secondary); padding: 8px 12px; border-radius: 4px; font-size: 12px; color: #ddd; margin-bottom: 4px;">
+                            <div><strong>Intro Title / Hook:</strong> "${escapeHtml(c.title)}"</div>
+                            <div style="margin-top: 4px;"><strong>Outro Script (max 10s):</strong> "${escapeHtml(c.hook_script)}"</div>
+                        </div>
+                    </div>
+                `;
+                
+                // Add hover style changes dynamically
+                card.addEventListener('mouseenter', () => {
+                    card.style.background = 'rgba(255, 255, 255, 0.02)';
+                    card.style.borderColor = 'rgba(255, 255, 255, 0.08)';
+                });
+                card.addEventListener('mouseleave', () => {
+                    card.style.background = 'rgba(255, 255, 255, 0.01)';
+                    card.style.borderColor = 'rgba(255, 255, 255, 0.03)';
+                });
+
+                // Toggle checkbox when card is clicked (except checkbox itself)
+                card.addEventListener('click', (e) => {
+                    if (e.target.tagName !== 'INPUT') {
+                        const cb = card.querySelector('.candidate-checkbox');
+                        cb.checked = !cb.checked;
+                    }
+                });
+                
+                candidatesList.appendChild(card);
+            });
+
+            selectionSection.style.display = 'block';
+            addLog("Please review candidates in the list above, select your favorite, and click 'Render Selected Clips'.");
+            
+            // Scroll to selection section
+            selectionSection.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+
+        btnSelectAll.addEventListener('click', () => {
+            const checkboxes = document.querySelectorAll('.candidate-checkbox');
+            const allChecked = Array.from(checkboxes).every(cb => cb.checked);
+            checkboxes.forEach(cb => cb.checked = !allChecked);
+            btnSelectAll.textContent = allChecked ? "Select All" : "Deselect All";
+        });
+
+        btnRenderSelected.addEventListener('click', async () => {
+            const checkedCheckboxes = document.querySelectorAll('.candidate-checkbox:checked');
+            const indices = Array.from(checkedCheckboxes).map(cb => parseInt(cb.value));
+            
+            if (indices.length === 0) {
+                alert("Please select at least one clip to render.");
+                return;
+            }
+
+            btnRenderSelected.disabled = true;
+            btnRenderSelected.textContent = "Submitting render...";
+            addLog(`Submitting rendering job for ${indices.length} selected clip(s)...`);
+
+            const elKey = elevenlabsKeyInput.value.trim();
+            const geminiKey = geminiKeyInput.value.trim();
+            const engine = ttsEngineSelect.value;
+            const voice = voiceIdSelect.value;
+
+            try {
+                const res = await fetch(`/render/${activeTaskId}`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        selected_indices: indices,
+                        tts_engine: engine,
+                        voice_id: voice,
+                        elevenlabs_api_key: elKey,
+                        gemini_api_key: geminiKey
+                    })
+                });
+
+                if (!res.ok) {
+                    throw new Error("Render job rejected by server: " + res.statusText);
+                }
+
+                selectionSection.style.display = 'none';
+                addLog("Rendering pipeline started on server. Resuming status tracking...");
+                
+                // Resume progress bar and logs tracking
+                trackProgress(activeTaskId);
+
+            } catch (err) {
+                addLog("Error starting render: " + err.message);
+                btnRenderSelected.disabled = false;
+                btnRenderSelected.textContent = "Render Selected Clips";
+            }
+        });
+
+        function displayClips(clips) {
+            if (!clips || clips.length === 0) {
+                addLog("No clips were successfully rendered.");
+                return;
+            }
+            
+            resultsSection.style.display = 'block';
+            clips.forEach(clip => {
+                const card = document.createElement('div');
+                card.className = 'clip-card';
+                
+                card.innerHTML = `
+                    <div class="video-container">
+                        <span class="virality-badge">🔥 Score: ${clip.virality_score}</span>
+                        <video controls>
+                            <source src="${clip.url}" type="video/mp4">
+                            Your browser does not support the video tag.
+                        </video>
+                    </div>
+                    <div class="clip-info">
+                        <div class="clip-meta">
+                            <span>Clip #${clip.id}</span>
+                            <span class="time">${clip.start_time} - ${clip.end_time}</span>
+                        </div>
+                        <h3 class="clip-title">${clip.title}</h3>
+                        <p class="clip-desc">${clip.description}</p>
+                        
+                        <div class="expandable-section">
+                            <div class="expand-trigger" onclick="toggleExpand(${clip.id})">
+                                <span>📄 Copy Caption & Script</span>
+                                <span id="arrow-${clip.id}">▼</span>
+                            </div>
+                            <div class="expand-content" id="content-${clip.id}">
+                                <label style="font-weight: 600; display:block; margin: 8px 0 4px 0;">Hook Voiceover Script:</label>
+                                <textarea class="textarea-copy" readonly>${clip.hook_script}</textarea>
+                                <button class="btn btn-copy" onclick="copyText(this)">Copy Hook Script</button>
+                                
+                                <label style="font-weight: 600; display:block; margin: 4px 0 4px 0;">Social Media Caption:</label>
+                                <textarea class="textarea-copy" readonly>${clip.social_caption}</textarea>
+                                <button class="btn btn-copy" onclick="copyText(this)">Copy Caption</button>
+                            </div>
+                        </div>
+                        
+                        <a href="${clip.url}" download="${clip.title}.mp4" class="btn btn-download" style="text-decoration: none;">
+                            <span>📥 Download Short</span>
+                        </a>
+                    </div>
+                `;
+                clipsGrid.appendChild(card);
+            });
+        }
+
+        window.toggleExpand = (id) => {
+            const content = document.getElementById(`content-${id}`);
+            const arrow = document.getElementById(`arrow-${id}`);
+            if (content.style.display === 'block') {
+                content.style.display = 'none';
+                arrow.innerText = '▼';
+            } else {
+                content.style.display = 'block';
+                arrow.innerText = '▲';
+            }
+        };
+
+        window.copyText = (button) => {
+            const textarea = button.previousElementSibling;
+            textarea.select();
+            document.execCommand('copy');
+            const originalText = button.innerText;
+            button.innerText = "Copied!";
+            button.style.backgroundColor = "var(--success)";
+            button.style.color = "#000";
+            setTimeout(() => {
+                button.innerText = originalText;
+                button.style.backgroundColor = "";
+                button.style.color = "";
+            }, 2000);
+        };
+    </script>
+</body>
+</html>
