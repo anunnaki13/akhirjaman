@@ -1,10 +1,21 @@
 import os
+import sys
 import json
 import asyncio
 import httpx
 import uuid
 import subprocess
 import base64
+import tempfile
+import shutil
+
+# Force UTF-8 stdout/stderr so log lines with characters like ✓, 🇮🇩, emoji
+# don't crash on Windows (default Windows console codepage is cp1252).
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
 from typing import Optional, List
 from fastapi import FastAPI, BackgroundTasks, HTTPException
 from fastapi.responses import HTMLResponse, StreamingResponse
@@ -15,10 +26,11 @@ from reframe import reframe_video_clip
 
 app = FastAPI(title="AI Auto Clipper Studio")
 
-BASE_DIR = "/home/damnation/yt/clipper"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 TEMPLATES_DIR = os.path.join(BASE_DIR, "templates")
 KEYS_FILE = os.path.join(BASE_DIR, "keys_config.json")
+TMP_DIR = tempfile.gettempdir()
 
 os.makedirs(STATIC_DIR, exist_ok=True)
 os.makedirs(TEMPLATES_DIR, exist_ok=True)
@@ -50,9 +62,10 @@ class GenerateRequest(BaseModel):
     gemini_api_key: Optional[str] = ""
     elevenlabs_api_key: Optional[str] = ""
     youtube_cookies: Optional[str] = ""
-    tts_engine: Optional[str] = "gemini"
-    voice_id: Optional[str] = "kore"
+    tts_engine: Optional[str] = "piper"
+    voice_id: Optional[str] = "id_ID-news_tts-medium"
     language: Optional[str] = "id"
+    caption_style: Optional[str] = "word"
 
 def load_keys():
     if os.path.exists(KEYS_FILE):
@@ -65,9 +78,10 @@ def load_keys():
                     "gemini_api_key": "",
                     "elevenlabs_api_key": "",
                     "youtube_cookies": "",
-                    "tts_engine": "gemini",
-                    "voice_id": "kore",
-                    "language": "id"
+                    "tts_engine": "piper",
+                    "voice_id": "id_ID-news_tts-medium",
+                    "language": "id",
+                    "caption_style": "word"
                 }
                 for k, v in defaults.items():
                     if k not in data:
@@ -81,14 +95,83 @@ def load_keys():
         "gemini_api_key": "",
         "elevenlabs_api_key": "",
         "youtube_cookies": "",
-        "tts_engine": "gemini",
-        "voice_id": "kore",
-        "language": "id"
+        "tts_engine": "piper",
+        "voice_id": "id_ID-news_tts-medium",
+        "language": "id",
+        "caption_style": "word"
     }
 
 def save_keys(data: dict):
     with open(KEYS_FILE, 'w') as f:
         json.dump(data, f)
+
+
+# ── Task State Persistence ───────────────────────────────────────────────────
+# tasks_progress lives only in memory, so a server restart wipes in-flight jobs
+# (including the post-analysis WaitingForSelection state — forcing a full
+# re-download + re-transcribe). We snapshot the durable parts of each job to
+# <job_dir>/state.json and restore them on startup.
+
+def save_task_state(task_id: str):
+    t = tasks_progress.get(task_id)
+    if not t:
+        return
+    job_dir = os.path.join(STATIC_DIR, task_id)
+    try:
+        os.makedirs(job_dir, exist_ok=True)
+        state = {
+            "status":     t.get("status"),
+            "progress":   t.get("progress", 0),
+            "results":    t.get("results", []),
+            "candidates": t.get("candidates", []),
+            "all_words":  t.get("all_words", []),
+            "logs":       t.get("logs", [])[-100:],  # keep a tail, not everything
+        }
+        tmp = os.path.join(job_dir, "state.json.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+        os.replace(tmp, os.path.join(job_dir, "state.json"))  # atomic
+    except Exception as e:
+        print(f"[{task_id}] save_task_state failed: {e}")
+
+
+def restore_tasks_from_disk():
+    """Reload persisted job states into memory on startup."""
+    if not os.path.isdir(STATIC_DIR):
+        return
+    restored = 0
+    for name in os.listdir(STATIC_DIR):
+        state_path = os.path.join(STATIC_DIR, name, "state.json")
+        if not os.path.exists(state_path):
+            continue
+        try:
+            # utf-8-sig tolerates a stray BOM (e.g. if hand-edited on Windows)
+            with open(state_path, encoding="utf-8-sig") as f:
+                state = json.load(f)
+            st = state.get("status")
+            # Jobs that were mid-work when the server died can't be resumed
+            # (their worker is gone) — mark Failed so the UI doesn't hang.
+            # WaitingForSelection IS resumable: video + candidates are on disk.
+            if st not in ("Completed", "Failed", "Cancelled", "WaitingForSelection"):
+                st = "Failed"
+            tasks_progress[name] = {
+                "status":     st,
+                "progress":   state.get("progress", 0),
+                "logs":       state.get("logs", []),
+                "results":    state.get("results", []),
+                "candidates": state.get("candidates", []),
+                "all_words":  state.get("all_words", []),
+            }
+            restored += 1
+        except Exception as e:
+            print(f"[startup] failed to restore {name}: {e}")
+    if restored:
+        print(f"[startup] restored {restored} job(s) from disk")
+
+
+@app.on_event("startup")
+def _on_startup():
+    restore_tasks_from_disk()
 
 def timestamp_to_seconds(ts: str) -> float:
     ts = ts.strip()
@@ -150,10 +233,11 @@ async def transcribe_with_groq(audio_path: str, groq_api_key: str, task_id: str)
     chunk_starts: list = list(range(0, max(1, int(total_dur)), CHUNK_SECONDS))
     all_lines: list   = []
     all_words: list   = []
+    last_http_error: str = ""
 
     for chunk_idx, chunk_start in enumerate(chunk_starts):
         check_cancelled(task_id)
-        chunk_path = f"/tmp/chunk_{uuid.uuid4().hex[:8]}.mp3"
+        chunk_path = os.path.join(TMP_DIR, f"chunk_{uuid.uuid4().hex[:8]}.mp3")
         try:
             chunk_proc = await asyncio.create_subprocess_exec(
                 "ffmpeg", "-y",
@@ -174,23 +258,31 @@ async def transcribe_with_groq(audio_path: str, groq_api_key: str, task_id: str)
             if not os.path.exists(chunk_path):
                 continue
 
+            # Read into memory so the multipart body is an in-memory bytes
+            # stream (httpx 0.28+ rejects sync file handles inside AsyncClient).
             with open(chunk_path, "rb") as f:
-                files = {"file": (os.path.basename(chunk_path), f, "audio/mp3")}
-                data  = {
-                    "model": "whisper-large-v3",
-                    "response_format": "verbose_json",
-                    "timestamp_granularities[]": "segment",
-                }
-                async with httpx.AsyncClient(timeout=120.0) as client:
-                    resp = await client.post(url, headers=headers, files=files, data=data)
+                file_bytes = f.read()
+            files = {"file": (os.path.basename(chunk_path), file_bytes, "audio/mp3")}
+            # Request BOTH word- and segment-level timestamps. Words drive
+            # karaoke caption sync; segments give human-readable transcript
+            # blocks for the AI analyzer prompt. List value ⇒ repeated form key.
+            data = {
+                "model": "whisper-large-v3",
+                "response_format": "verbose_json",
+                "timestamp_granularities[]": ["word", "segment"],
+            }
+            async with httpx.AsyncClient(timeout=120.0) as client:
+                resp = await client.post(url, headers=headers, files=files, data=data)
 
             check_cancelled(task_id)
 
             if resp.status_code != 200:
-                print(f"Groq chunk {chunk_idx} error {resp.status_code}: {resp.text}")
+                last_http_error = f"HTTP {resp.status_code}: {resp.text[:300]}"
+                print(f"Groq chunk {chunk_idx} error {last_http_error}")
                 continue
 
-            segments = resp.json().get("segments") or []
+            body = resp.json()
+            segments = body.get("segments") or []
             for seg in segments:
                 seg_start = (seg.get("start") or 0.0) + chunk_start
                 seg_end   = (seg.get("end")   or 0.0) + chunk_start
@@ -198,17 +290,40 @@ async def transcribe_with_groq(audio_path: str, groq_api_key: str, task_id: str)
                 if not seg_text:
                     continue
                 all_lines.append(f"[{fmt_time(seg_start)} - {fmt_time(seg_end)}] {seg_text}")
-                # Distribute duration evenly across words for caption timing
-                seg_words = seg_text.split()
-                if seg_words:
-                    dur_per_word = max(0.05, (seg_end - seg_start) / len(seg_words))
-                    for i, w in enumerate(seg_words):
-                        ws = seg_start + i * dur_per_word
-                        all_words.append({"word": w, "start": ws, "end": ws + dur_per_word})
+
+            # Use Whisper's REAL word timestamps when available — much tighter
+            # caption sync than evenly distributing across segments.
+            words = body.get("words") or []
+            if words:
+                for w in words:
+                    w_text = (w.get("word") or "").strip()
+                    w_start = w.get("start")
+                    w_end = w.get("end")
+                    if not w_text or w_start is None or w_end is None:
+                        continue
+                    all_words.append({
+                        "word": w_text,
+                        "start": float(w_start) + chunk_start,
+                        "end": float(w_end) + chunk_start,
+                    })
+            else:
+                # Fallback: API didn't return word-level. Distribute evenly per segment.
+                for seg in segments:
+                    seg_start = (seg.get("start") or 0.0) + chunk_start
+                    seg_end   = (seg.get("end")   or 0.0) + chunk_start
+                    seg_words = (seg.get("text") or "").strip().split()
+                    if seg_words:
+                        dur_per_word = max(0.05, (seg_end - seg_start) / len(seg_words))
+                        for i, w in enumerate(seg_words):
+                            ws = seg_start + i * dur_per_word
+                            all_words.append({"word": w, "start": ws, "end": ws + dur_per_word})
         finally:
             if os.path.exists(chunk_path):
                 os.remove(chunk_path)
 
+    if not all_lines and last_http_error:
+        # Surface API error to caller rather than the misleading "empty transcript"
+        raise Exception(f"Groq Whisper API rejected all chunks. {last_http_error}")
     return "\n".join(all_lines), all_words
 
 async def tts_with_gemini(text: str, api_key: str, voice_name: str = "kore") -> bytes:
@@ -268,6 +383,76 @@ async def tts_with_elevenlabs(text: str, api_key: str, voice_id: str) -> bytes:
     return resp.content
 
 
+# ── Piper TTS (Local, Free, ID + EN) ───────────────────────────────────────
+PIPER_VOICES_DIR = os.path.join(BASE_DIR, "voices")
+_PIPER_VOICE_CACHE = {}
+
+def _piper_voice_paths(voice_id: str):
+    onnx = os.path.join(PIPER_VOICES_DIR, f"{voice_id}.onnx")
+    cfg  = os.path.join(PIPER_VOICES_DIR, f"{voice_id}.onnx.json")
+    return onnx, cfg
+
+def _piper_voice_url_base(voice_id: str) -> str:
+    """voice_id like 'id_ID-news_tts-medium' → HF directory URL."""
+    parts = voice_id.split("-")
+    if len(parts) != 3:
+        raise ValueError(f"Invalid piper voice id: {voice_id}")
+    locale, name, quality = parts
+    lang = locale.split("_")[0]
+    return f"https://huggingface.co/rhasspy/piper-voices/resolve/main/{lang}/{locale}/{name}/{quality}"
+
+async def ensure_piper_voice(voice_id: str):
+    """Download Piper ONNX + JSON config on first use; cached on disk afterwards."""
+    onnx_path, cfg_path = _piper_voice_paths(voice_id)
+    if os.path.exists(onnx_path) and os.path.exists(cfg_path):
+        return onnx_path, cfg_path
+    os.makedirs(PIPER_VOICES_DIR, exist_ok=True)
+    base = _piper_voice_url_base(voice_id)
+    async with httpx.AsyncClient(timeout=300.0, follow_redirects=True) as client:
+        for url, dest in [(f"{base}/{voice_id}.onnx", onnx_path),
+                          (f"{base}/{voice_id}.onnx.json", cfg_path)]:
+            if os.path.exists(dest):
+                continue
+            r = await client.get(url)
+            r.raise_for_status()
+            with open(dest, "wb") as f:
+                f.write(r.content)
+    return onnx_path, cfg_path
+
+async def tts_with_piper(text: str, voice_id: str = "id_ID-news_tts-medium",
+                         use_cuda: bool = False) -> bytes:
+    """
+    Generate TTS via Piper (local ONNX inference). Returns WAV bytes.
+    Auto-downloads ~25-60MB voice file once, then runs fully offline.
+    Voice ids follow Piper convention: `<locale>-<name>-<quality>`.
+    """
+    onnx_path, cfg_path = await ensure_piper_voice(voice_id)
+
+    if voice_id not in _PIPER_VOICE_CACHE:
+        from piper import PiperVoice
+        _PIPER_VOICE_CACHE[voice_id] = await asyncio.to_thread(
+            PiperVoice.load, onnx_path, cfg_path, use_cuda
+        )
+    voice = _PIPER_VOICE_CACHE[voice_id]
+
+    def _synth():
+        import wave, io
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)  # int16
+            wav.setframerate(voice.config.sample_rate)
+            for chunk in voice.synthesize(text):
+                wav.writeframes(chunk.audio_int16_bytes)
+        buf.seek(0)
+        return buf.read()
+
+    audio = await asyncio.to_thread(_synth)
+    if not audio:
+        raise RuntimeError(f"Piper returned empty audio for voice '{voice_id}'")
+    return audio
+
+
 async def tts_with_edge(text: str, voice: str = "id-ID-ArdiNeural") -> bytes:
     """
     Generate TTS audio via Microsoft Edge TTS (free, no API key).
@@ -298,41 +483,57 @@ async def tts_with_edge(text: str, voice: str = "id-ID-ArdiNeural") -> bytes:
     return data
 
 
-async def analyze_with_openrouter(transcript: str, openrouter_api_key: str, clip_count: int = 3, language: str = "id") -> list:
-    """Send transcript to OpenRouter with best available model and get highlight clips."""
+def build_analysis_prompt(transcript: str, clip_count: int = 3, language: str = "id") -> str:
+    """Single source of truth for the highlight-analysis prompt (shared by the
+    OpenRouter and Gemini paths). Produces a spoken HOOK for the intro card and
+    a spoken CONCLUSION for the outro card — the two TTS lines that bracket the
+    original-audio clip."""
+    if language == "id":
+        lang_instruction = "Indonesian"
+        style = (
+            "GAYA BAHASA (WAJIB): Semua teks berbahasa Indonesia yang SANTAI & GAUL "
+            "ala kreator TikTok/Shorts anak muda. Pakai sapaan akrab ('lo/gue' atau "
+            "'kalian'), kalimat pendek, energik, dan natural diucapkan. Hindari bahasa "
+            "formal/kaku/baku berita. Tetap jelas dan JUJUR — dilarang clickbait bohong.\n\n"
+        )
+    else:
+        lang_instruction = "English"
+        style = ""
 
-    lang_instruction = "Indonesian" if language == "id" else "English"
-
-    prompt = (
-        "You are a professional video editor and viral social media growth specialist.\n"
+    return (
+        "You are a professional short-form video editor and viral growth specialist.\n"
         "Below is the video transcript (with timestamps) for analysis:\n\n"
         f"{transcript}\n\n"
         f"Find the TOP {clip_count} most engaging, mind-blowing, or highly informative segments that would make "
         "excellent 9:16 vertical short-form videos (TikTok / Reels / YouTube Shorts).\n\n"
+        + style +
         "CRITICAL INSTRUCTIONS FOR HIGHLIGHT CLIPS:\n"
-        "1. PRIORITIZE SUBSTANCE OVER BANTER: Focus heavily on core intellectual topics, mind-bending concepts (like simulation theory, alternate universes, science), "
-        "academic/business insights, and real facts or stories. Avoid clipping casual joking, off-topic banter, or setup talk.\n"
-        "2. CAPTURE COMPLETE COHERENT THOUGHTS: Ensure each clip is a self-contained story or explanation. "
-        "The start timestamp must hook the viewer directly with the mind-blowing statement/question, and the end timestamp must wrap up the explanation fully "
-        "without cutting the speaker off mid-sentence or mid-idea.\n"
-        "3. VIRAL VALUE: Pick segments where the speakers reveal something shock-inducing, deeply interesting, or counter-intuitive.\n\n"
-        f"For each segment provide the following in {lang_instruction} language:\n"
-        f"1. A short punchy title (max 7 words, in {lang_instruction}) — for on-screen text overlay and intro voiceover\n"
-        f"2. Brief analysis of why it will go viral (in {lang_instruction})\n"
-        "3. Start timestamp (MM:SS format)\n"
-        "4. End timestamp (MM:SS format)\n"
-        f"5. Explanatory narrator outro (max 2 sentences, in {lang_instruction}, MUST be under 20 words so it can be spoken in under 10 seconds): "
-        "Briefly summarize the resolution, context, or key takeaway of this clip. This will be spoken at the very end of the video.\n"
-        f"6. On-screen intro label (≤10 words, in {lang_instruction}): A brief identifier shown as text on the frozen intro card. "
-        "Example: 'Joe Rogan Experience | Dr. Andrew Huberman'\n"
-        f"7. Full social media caption with engaging {lang_instruction} copy and trending hashtags\n"
-        "8. Predicted virality score 1-100\n\n"
+        "1. PRIORITIZE SUBSTANCE OVER BANTER: Focus on core intellectual topics, mind-bending concepts, "
+        "academic/business insights, and real facts or stories. Avoid casual joking, off-topic banter, or setup talk.\n"
+        "2. CAPTURE COMPLETE COHERENT THOUGHTS: Each clip must be self-contained. Start where the idea hooks the "
+        "viewer; end where the thought fully wraps up — never mid-sentence.\n"
+        "3. VIRAL VALUE: Pick segments that reveal something shocking, deeply interesting, or counter-intuitive.\n\n"
+        f"For each segment provide the following (all text fields in {lang_instruction}):\n"
+        f"1. title — a short punchy on-screen title (max 7 words). SHOWN AS TEXT ONLY, not spoken.\n"
+        "2. intro_hook — THE SPOKEN HOOK for the first 3 seconds (voiceover on the frozen intro card). "
+        "ONE punchy sentence, MAX 14 words, built to STOP THE SCROLL with a curiosity gap or bold claim. "
+        "It must NOT just repeat the title. This is THE most important field for retention. "
+        "Example vibe: 'Ternyata selama ini kita salah total soal ini...'\n"
+        "3. description — short analysis of why it goes viral.\n"
+        "4. start_time (MM:SS).\n"
+        "5. end_time (MM:SS).\n"
+        "6. hook_script — THE SPOKEN CONCLUSION at the very end (voiceover on the frozen outro card). "
+        "Max 2 sentences, UNDER 20 words (spoken under 10 seconds): land a satisfying payoff, takeaway, or punchline.\n"
+        "7. clip_intro — on-screen intro label (≤10 words). Example: 'Joe Rogan | Dr. Andrew Huberman'.\n"
+        "8. social_caption — full social caption with engaging copy and trending hashtags.\n"
+        "9. virality_score — predicted 1-100.\n\n"
         "IMPORTANT: Each clip must be 30-90 seconds long.\n\n"
         "Reply ONLY with pure JSON — no markdown, no explanation — matching this schema exactly:\n"
         "{\n"
         "  \"clips\": [\n"
         "    {\n"
         "      \"title\": \"string\",\n"
+        "      \"intro_hook\": \"string\",\n"
         "      \"description\": \"string\",\n"
         "      \"start_time\": \"MM:SS\",\n"
         "      \"end_time\": \"MM:SS\",\n"
@@ -344,7 +545,13 @@ async def analyze_with_openrouter(transcript: str, openrouter_api_key: str, clip
         "  ]\n"
         "}"
     )
-    
+
+
+async def analyze_with_openrouter(transcript: str, openrouter_api_key: str, clip_count: int = 3, language: str = "id") -> list:
+    """Send transcript to OpenRouter with best available model and get highlight clips."""
+
+    prompt = build_analysis_prompt(transcript, clip_count, language)
+
     payload = {
         "model": OPENROUTER_MODEL,
         "messages": [{"role": "user", "content": prompt}],
@@ -378,50 +585,8 @@ async def analyze_with_openrouter(transcript: str, openrouter_api_key: str, clip
 
 async def analyze_with_gemini_direct(transcript: str, gemini_api_key: str, clip_count: int = 3, language: str = "id") -> list:
     """Send transcript directly to Google Gemini API and get highlight clips."""
-    
-    lang_instruction = "Indonesian" if language == "id" else "English"
 
-    prompt = (
-        "You are a professional video editor and viral social media growth specialist.\n"
-        "Below is the video transcript (with timestamps) for analysis:\n\n"
-        f"{transcript}\n\n"
-        f"Find the TOP {clip_count} most engaging, mind-blowing, or highly informative segments that would make "
-        "excellent 9:16 vertical short-form videos (TikTok / Reels / YouTube Shorts).\n\n"
-        "CRITICAL INSTRUCTIONS FOR HIGHLIGHT CLIPS:\n"
-        "1. PRIORITIZE SUBSTANCE OVER BANTER: Focus heavily on core intellectual topics, mind-bending concepts (like simulation theory, alternate universes, science), "
-        "academic/business insights, and real facts or stories. Avoid clipping casual joking, off-topic banter, or setup talk.\n"
-        "2. CAPTURE COMPLETE COHERENT THOUGHTS: Ensure each clip is a self-contained story or explanation. "
-        "The start timestamp must hook the viewer directly with the mind-blowing statement/question, and the end timestamp must wrap up the explanation fully "
-        "without cutting the speaker off mid-sentence or mid-idea.\n"
-        "3. VIRAL VALUE: Pick segments where the speakers reveal something shock-inducing, deeply interesting, or counter-intuitive.\n\n"
-        f"For each segment provide the following in {lang_instruction} language:\n"
-        f"1. A short punchy title (max 7 words, in {lang_instruction}) — for on-screen text overlay and intro voiceover\n"
-        f"2. Brief analysis of why it will go viral (in {lang_instruction})\n"
-        "3. Start timestamp (MM:SS format)\n"
-        "4. End timestamp (MM:SS format)\n"
-        f"5. Explanatory narrator outro (max 2 sentences, in {lang_instruction}, MUST be under 20 words so it can be spoken in under 10 seconds): "
-        "Briefly summarize the resolution, context, or key takeaway of this clip. This will be spoken at the very end of the video.\n"
-        f"6. On-screen intro label (≤10 words, in {lang_instruction}): A brief identifier shown as text on the frozen intro card. "
-        "Example: 'Joe Rogan Experience | Dr. Andrew Huberman'\n"
-        f"7. Full social media caption with engaging {lang_instruction} copy and trending hashtags\n"
-        "8. Predicted virality score 1-100\n\n"
-        "IMPORTANT: Each clip must be 30-90 seconds long.\n\n"
-        "Reply ONLY with pure JSON matching this schema:\n"
-        "{\n"
-        "  \"clips\": [\n"
-        "    {\n"
-        "      \"title\": \"string\",\n"
-        "      \"description\": \"string\",\n"
-        "      \"start_time\": \"MM:SS\",\n"
-        "      \"end_time\": \"MM:SS\",\n"
-        "      \"hook_script\": \"string\",\n"
-        "      \"clip_intro\": \"string\",\n"
-        "      \"social_caption\": \"string\",\n"
-        "      \"virality_score\": 85\n"
-        "    }\n"
-        "  ]\n"
-        "}"
-    )
+    prompt = build_analysis_prompt(transcript, clip_count, language)
 
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
@@ -468,20 +633,31 @@ async def run_analysis_pipeline(task_id: str, req: GenerateRequest):
         # ── Step 1: Download YouTube Video ──────────────────────────────────
         await update_task(task_id, "Downloading Video", 5, "Starting YouTube download...")
 
-        ytdlp_path = os.path.join(BASE_DIR, "venv", "bin", "yt-dlp")
-        # Find Node.js — check known mise path first, then PATH
-        node_path = "/home/damnation/.local/share/mise/installs/node/lts/bin/node"
-        if not os.path.exists(node_path):
-            node_path = subprocess.run(["which", "node"], capture_output=True, text=True).stdout.strip()
+        # Locate yt-dlp: prefer project venv (cross-platform), fall back to PATH
+        if os.name == "nt":
+            ytdlp_path = os.path.join(BASE_DIR, "venv", "Scripts", "yt-dlp.exe")
+        else:
+            ytdlp_path = os.path.join(BASE_DIR, "venv", "bin", "yt-dlp")
+        if not os.path.exists(ytdlp_path):
+            ytdlp_path = shutil.which("yt-dlp") or "yt-dlp"
+
+        # Node.js (used by yt-dlp --js-runtimes when available)
+        node_path = shutil.which("node") or ""
 
         base_args = [
-            ytdlp_path, 
-            "--merge-output-format", "mp4", 
+            ytdlp_path,
+            "--merge-output-format", "mp4",
             "-o", input_video_path,
-            "--remote-components", "ejs:github"
         ]
-        if node_path and os.path.exists(node_path):
+        if node_path:
             base_args += ["--js-runtimes", f"node:{node_path}"]
+            # YouTube DASH formats now require solving an obfuscated `nsig` JS
+            # challenge. yt-dlp ships the solver ("EJS") as a separately-fetched
+            # remote component that is OFF by default; without it every video/
+            # audio format is skipped and only storyboard images remain
+            # ("Requested format is not available"). This downloads the solver
+            # lib from GitHub once, then caches it. Requires a JS runtime (node).
+            base_args += ["--remote-components", "ejs:github"]
 
         if req.youtube_cookies and req.youtube_cookies.strip():
             with open(cookies_path, "w") as f:
@@ -599,9 +775,13 @@ async def run_analysis_pipeline(task_id: str, req: GenerateRequest):
 
         await update_task(task_id, "WaitingForSelection", 55,
             f"AI found {len(clips)} viral highlight candidates! Please choose which videos to render in the UI.")
+        save_task_state(task_id)  # survive restart: candidates + words on disk
 
     except Exception as e:
         # Cleanup on failure
+        import traceback
+        tb = traceback.format_exc()
+        print(f"[{task_id}] ANALYSIS FAILED:\n{tb}")
         for p in [input_video_path, extracted_audio_path, cookies_path]:
             if os.path.exists(p):
                 try: os.remove(p)
@@ -609,7 +789,9 @@ async def run_analysis_pipeline(task_id: str, req: GenerateRequest):
         if tasks_progress.get(task_id, {}).get("status") == "Cancelled":
             await update_task(task_id, "Cancelled", 100, "Task cancelled.")
         else:
-            await update_task(task_id, "Failed", 100, f"Error occurred during analysis: {e}")
+            err_repr = f"{type(e).__name__}: {e}" if str(e) else f"{type(e).__name__} (empty message)"
+            await update_task(task_id, "Failed", 100, f"Error occurred during analysis: {err_repr}")
+        save_task_state(task_id)
 
 
 async def run_rendering_pipeline(task_id: str, selected_indices: list, req: GenerateRequest):
@@ -642,9 +824,22 @@ async def run_rendering_pipeline(task_id: str, selected_indices: list, req: Gene
             f"Starting render pipeline for {num_clips} selected clips...")
 
         result_clips = []
+        completed = 0
+        # Cap concurrent clips: the RTX-class NVENC session limit is ~3, and
+        # each clip already saturates CPU (face tracking) + GPU (encode), so 3
+        # in flight is the sweet spot. Higher just thrashes.
+        MAX_PARALLEL = 3
+        render_sem = asyncio.Semaphore(MAX_PARALLEL)
+
+        def cur_prog():
+            # Progress reflects clips finished (parallel ⇒ not strictly ordered)
+            return 60 + int((completed / num_clips) * 38)
 
         # ── Step 5: Per-clip: TTS + Reframe ─────────────────────────────────
-        for render_idx, (orig_idx, clip) in enumerate(clips_to_render):
+        # Each clip is an independent coroutine; render_sem bounds how many run
+        # at once. TTS awaits + reframe (in a worker thread) overlap across clips.
+        async def render_clip(render_idx, orig_idx, clip):
+            nonlocal completed
             check_cancelled(task_id)
             clip_title      = clip.get("title", f"Clip {orig_idx + 1}")
             clip_intro_text = clip.get("clip_intro", "")
@@ -652,8 +847,13 @@ async def run_rendering_pipeline(task_id: str, selected_indices: list, req: Gene
             end_str         = clip.get("end_time", "00:30")
             hook_text       = clip.get("hook_script", "")
             
-            # Progress calculation based on current render clip
-            base_prog = 60 + int((render_idx / num_clips) * 38)
+            # Progress reflects overall completion (clips run concurrently)
+            base_prog = cur_prog()
+
+            # Intro TTS speaks the strong HOOK (falls back to the title for
+            # older candidates that predate the intro_hook field). The title bar
+            # still shows `clip_title`.
+            intro_voice_text = (clip.get("intro_hook") or "").strip() or clip_title
 
             start_sec = timestamp_to_seconds(start_str)
             end_sec   = timestamp_to_seconds(end_str)
@@ -664,18 +864,19 @@ async def run_rendering_pipeline(task_id: str, selected_indices: list, req: Gene
 
             # --- 5a. TTS Voiceover via Gemini, ElevenLabs, or Edge ------------
             tts_engine = req.tts_engine or "gemini"
+            # Legacy alias: "kokoro" UI value now maps to local Piper TTS
             if tts_engine == "kokoro":
-                tts_engine = "edge"
+                tts_engine = "piper"
             
             if tts_engine == "elevenlabs" and req.elevenlabs_api_key:
                 voice_name = req.voice_id or "pNInz6obpgDQGcFmaJgB"
                 
                 # Intro Voiceover (reads clip_title)
-                if clip_title:
+                if intro_voice_text:
                     await update_task(task_id, "Generating Voiceover", base_prog,
-                        f"[Clip {orig_idx+1}] Generating ElevenLabs TTS Intro ({voice_name}): \"{clip_title}\"")
+                        f"[Clip {orig_idx+1}] Generating ElevenLabs TTS Hook ({voice_name}): \"{intro_voice_text}\"")
                     try:
-                        mp3_bytes = await tts_with_elevenlabs(clip_title, req.elevenlabs_api_key, voice_name)
+                        mp3_bytes = await tts_with_elevenlabs(intro_voice_text, req.elevenlabs_api_key, voice_name)
                         check_cancelled(task_id)
                         intro_audio_path = os.path.join(job_dir, f"intro_{orig_idx+1}.mp3")
                         with open(intro_audio_path, "wb") as f:
@@ -704,11 +905,11 @@ async def run_rendering_pipeline(task_id: str, selected_indices: list, req: Gene
                 voice_name = (req.voice_id or "kore").lower()
                 
                 # Intro Voiceover (reads clip_title)
-                if clip_title:
+                if intro_voice_text:
                     await update_task(task_id, "Generating Voiceover", base_prog,
-                        f"[Clip {orig_idx+1}] Generating Gemini TTS Intro ({voice_name}): \"{clip_title}\"")
+                        f"[Clip {orig_idx+1}] Generating Gemini TTS Hook ({voice_name}): \"{intro_voice_text}\"")
                     try:
-                        pcm_bytes = await tts_with_gemini(clip_title, req.gemini_api_key, voice_name)
+                        pcm_bytes = await tts_with_gemini(intro_voice_text, req.gemini_api_key, voice_name)
                         check_cancelled(task_id)
                         pcm_path  = os.path.join(job_dir, f"intro_{orig_idx+1}.pcm")
                         intro_audio_path = os.path.join(job_dir, f"intro_{orig_idx+1}.mp3")
@@ -773,16 +974,54 @@ async def run_rendering_pipeline(task_id: str, selected_indices: list, req: Gene
                             f"[Clip {orig_idx+1}] Outro TTS failed: {te}")
                         outro_audio_path = None
 
+            elif tts_engine == "piper":
+                # Local ONNX inference — no API key, no internet (after voice download)
+                voice_name = req.voice_id or "id_ID-news_tts-medium"
+
+                # Intro Voiceover
+                if intro_voice_text:
+                    await update_task(task_id, "Generating Voiceover", base_prog,
+                        f"[Clip {orig_idx+1}] Generating Piper TTS Hook ({voice_name}): \"{intro_voice_text}\"")
+                    try:
+                        wav_bytes = await tts_with_piper(intro_voice_text, voice_id=voice_name)
+                        check_cancelled(task_id)
+                        intro_audio_path = os.path.join(job_dir, f"intro_{orig_idx+1}.wav")
+                        with open(intro_audio_path, "wb") as f:
+                            f.write(wav_bytes)
+                        if not os.path.exists(intro_audio_path):
+                            intro_audio_path = None
+                    except Exception as te:
+                        await update_task(task_id, "Generating Voiceover", base_prog,
+                            f"[Clip {orig_idx+1}] Intro Piper TTS failed: {te}")
+                        intro_audio_path = None
+
+                # Outro Voiceover
+                if hook_text:
+                    await update_task(task_id, "Generating Voiceover", base_prog + 1,
+                        f"[Clip {orig_idx+1}] Generating Piper TTS Outro ({voice_name}): \"{hook_text[:55]}...\"")
+                    try:
+                        wav_bytes = await tts_with_piper(hook_text, voice_id=voice_name)
+                        check_cancelled(task_id)
+                        outro_audio_path = os.path.join(job_dir, f"outro_{orig_idx+1}.wav")
+                        with open(outro_audio_path, "wb") as f:
+                            f.write(wav_bytes)
+                        if not os.path.exists(outro_audio_path):
+                            outro_audio_path = None
+                    except Exception as te:
+                        await update_task(task_id, "Generating Voiceover", base_prog,
+                            f"[Clip {orig_idx+1}] Outro Piper TTS failed: {te}")
+                        outro_audio_path = None
+
             elif tts_engine == "edge":
                 # Free online Edge TTS — no API key needed
                 voice_name = req.voice_id or "id-ID-ArdiNeural"
 
                 # Intro Voiceover
-                if clip_title:
+                if intro_voice_text:
                     await update_task(task_id, "Generating Voiceover", base_prog,
-                        f"[Clip {orig_idx+1}] Generating Edge TTS Intro ({voice_name}): \"{clip_title}\"")
+                        f"[Clip {orig_idx+1}] Generating Edge TTS Hook ({voice_name}): \"{intro_voice_text}\"")
                     try:
-                        mp3_bytes = await tts_with_edge(clip_title, voice=voice_name)
+                        mp3_bytes = await tts_with_edge(intro_voice_text, voice=voice_name)
                         check_cancelled(task_id)
                         intro_audio_path = os.path.join(job_dir, f"intro_{orig_idx+1}.mp3")
                         with open(intro_audio_path, "wb") as f:
@@ -836,6 +1075,7 @@ async def run_rendering_pipeline(task_id: str, selected_indices: list, req: Gene
                     subtitle_words=clip_words if clip_words else None,
                     clip_title=clip_title,
                     clip_intro=clip_intro_text,
+                    caption_style=req.caption_style or "word",
                     check_cancelled=lambda: tasks_progress.get(task_id, {}).get("status") == "Cancelled",
                     register_proc=lambda p: register_process(task_id, p),
                     unregister_proc=lambda p: unregister_process(task_id, p)
@@ -855,10 +1095,11 @@ async def run_rendering_pipeline(task_id: str, selected_indices: list, req: Gene
                         "hook_script": hook_text,
                         "url": f"/static/{task_id}/{clip_filename}"
                     })
-                    await update_task(task_id, "Reframing Video", base_prog + 3,
-                        f"[Clip {orig_idx+1}] Rendered successfully ✓")
+                    completed += 1
+                    await update_task(task_id, "Reframing Video", cur_prog(),
+                        f"[Clip {orig_idx+1}] Rendered successfully ✓ ({completed}/{num_clips})")
                 else:
-                    await update_task(task_id, "Reframing Video", base_prog + 3,
+                    await update_task(task_id, "Reframing Video", cur_prog(),
                         f"[Clip {orig_idx+1}] Render produced no output file.")
             except Exception as re_err:
                 await update_task(task_id, "Reframing Video", base_prog + 3,
@@ -872,6 +1113,16 @@ async def run_rendering_pipeline(task_id: str, selected_indices: list, req: Gene
                     try: os.remove(p)
                     except: pass
 
+        # Dispatch all clips concurrently, bounded by render_sem.
+        async def _guarded(render_idx, orig_idx, clip):
+            async with render_sem:
+                await render_clip(render_idx, orig_idx, clip)
+
+        await asyncio.gather(*[
+            _guarded(render_idx, orig_idx, clip)
+            for render_idx, (orig_idx, clip) in enumerate(clips_to_render)
+        ])
+
         # Cleanup source assets
         for p in [input_video_path, extracted_audio_path, cookies_path]:
             if os.path.exists(p):
@@ -880,6 +1131,7 @@ async def run_rendering_pipeline(task_id: str, selected_indices: list, req: Gene
 
         await update_task(task_id, "Completed", 100,
             f"Done! {len(result_clips)}/{num_clips} clips rendered.", result_clips)
+        save_task_state(task_id)  # persist final results so they survive restart
 
     except Exception as e:
         for p in [input_video_path, extracted_audio_path, cookies_path]:
@@ -890,16 +1142,18 @@ async def run_rendering_pipeline(task_id: str, selected_indices: list, req: Gene
             await update_task(task_id, "Cancelled", 100, "Task cancelled.")
         else:
             await update_task(task_id, "Failed", 100, f"Error occurred during rendering: {e}")
+        save_task_state(task_id)
 
 
 # ── API Routes ─────────────────────────────────────────────────────────────
 
 class RenderRequest(BaseModel):
     selected_indices: List[int]
-    tts_engine: Optional[str] = "gemini"
-    voice_id: Optional[str] = "kore"
+    tts_engine: Optional[str] = "piper"
+    voice_id: Optional[str] = "id_ID-news_tts-medium"
     elevenlabs_api_key: Optional[str] = ""
     gemini_api_key: Optional[str] = ""
+    caption_style: Optional[str] = "word"
 
 @app.post("/generate")
 def start_generation(req: GenerateRequest, background_tasks: BackgroundTasks):
@@ -918,7 +1172,8 @@ def start_generation(req: GenerateRequest, background_tasks: BackgroundTasks):
         "youtube_cookies": req.youtube_cookies,
         "tts_engine": req.tts_engine,
         "voice_id": req.voice_id,
-        "language": req.language
+        "language": req.language,
+        "caption_style": req.caption_style
     })
     background_tasks.add_task(run_analysis_pipeline, task_id, req)
     return {"task_id": task_id}
@@ -942,6 +1197,8 @@ def start_rendering(task_id: str, req: RenderRequest, background_tasks: Backgrou
         current_keys["tts_engine"] = req.tts_engine
     if req.voice_id:
         current_keys["voice_id"] = req.voice_id
+    if req.caption_style:
+        current_keys["caption_style"] = req.caption_style
     save_keys(current_keys)
 
     # Reconstruct GenerateRequest options for the render thread
@@ -954,7 +1211,8 @@ def start_rendering(task_id: str, req: RenderRequest, background_tasks: Backgrou
         youtube_cookies=current_keys["youtube_cookies"],
         tts_engine=current_keys["tts_engine"],
         voice_id=current_keys["voice_id"],
-        language=current_keys.get("language", "id")
+        language=current_keys.get("language", "id"),
+        caption_style=current_keys.get("caption_style", "word")
     )
 
     background_tasks.add_task(run_rendering_pipeline, task_id, req.selected_indices, gen_req)
@@ -1001,6 +1259,54 @@ def cancel_task(task_id: str):
 
     return {"status": "cancelled", "task_id": task_id}
 
+@app.get("/jobs")
+def list_jobs():
+    """Summaries of all known jobs (in-memory + restored from disk), for the
+    history panel. Newest jobs are not time-tracked, so order is best-effort."""
+    jobs = []
+    for tid, t in tasks_progress.items():
+        results = t.get("results", []) or []
+        candidates = t.get("candidates", []) or []
+        # A human-friendly label: first rendered clip title, else first candidate
+        title = ""
+        if results:
+            title = results[0].get("title", "")
+        elif candidates:
+            title = candidates[0].get("title", "")
+        jobs.append({
+            "task_id": tid,
+            "status": t.get("status", "Unknown"),
+            "progress": t.get("progress", 0),
+            "num_clips": len(results),
+            "num_candidates": len(candidates),
+            "title": title,
+        })
+    return {"jobs": jobs}
+
+@app.post("/delete/{task_id}")
+def delete_job(task_id: str):
+    """Delete a job: kill any running processes, drop in-memory state, and
+    remove its on-disk folder (clips + state.json)."""
+    # Kill any running processes for this job first
+    if task_id in active_processes:
+        for p in list(active_processes[task_id]):
+            try: p.kill()
+            except Exception: pass
+        active_processes.pop(task_id, None)
+
+    tasks_progress.pop(task_id, None)
+
+    # Remove the job folder — guard against path traversal (must stay in STATIC_DIR)
+    job_dir = os.path.abspath(os.path.join(STATIC_DIR, task_id))
+    if not job_dir.startswith(os.path.abspath(STATIC_DIR) + os.sep):
+        raise HTTPException(status_code=400, detail="Invalid task id")
+    removed = False
+    if os.path.isdir(job_dir):
+        shutil.rmtree(job_dir, ignore_errors=True)
+        removed = not os.path.isdir(job_dir)
+
+    return {"status": "deleted", "task_id": task_id, "folder_removed": removed}
+
 @app.get("/keys")
 def get_saved_keys():
     return load_keys()
@@ -1009,6 +1315,6 @@ def get_saved_keys():
 def serve_index():
     index_file = os.path.join(TEMPLATES_DIR, "index.html")
     if os.path.exists(index_file):
-        with open(index_file) as f:
+        with open(index_file, encoding="utf-8") as f:
             return f.read()
     return "<h1>Frontend not found.</h1>"

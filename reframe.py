@@ -2,9 +2,16 @@ import os
 import re
 import cv2
 import numpy as np
+import shutil
 import subprocess
 import uuid
+import tempfile
 import urllib.request
+from collections import deque
+
+import mediapipe as mp
+from mediapipe.tasks import python as _mp_tasks
+from mediapipe.tasks.python import vision as _mp_vision
 
 # ── OpenCV DNN Face Detector ─────────────────────────────────────────────────
 MODEL_DIR  = os.path.join(os.path.dirname(__file__), "models")
@@ -14,8 +21,90 @@ CAFFEMODEL = os.path.join(MODEL_DIR, "res10_300x300_ssd_iter_140000.caffemodel")
 PROTOTXT_URL   = "https://raw.githubusercontent.com/opencv/opencv/master/samples/dnn/face_detector/deploy.prototxt"
 CAFFEMODEL_URL = "https://github.com/opencv/opencv_3rdparty/raw/dnn_samples_face_detector_20170830/res10_300x300_ssd_iter_140000.caffemodel"
 
-# Liberation Sans Bold — always on Ubuntu; used for drawtext title bar
-FONT_BOLD = "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"
+# Mediapipe Tasks API — face landmarker model (~7 MB) downloaded on first use
+FACE_LANDMARKER_PATH = os.path.join(MODEL_DIR, "face_landmarker.task")
+FACE_LANDMARKER_URL  = (
+    "https://storage.googleapis.com/mediapipe-models/face_landmarker/"
+    "face_landmarker/float16/latest/face_landmarker.task"
+)
+
+def ensure_face_landmarker_model():
+    if not os.path.exists(FACE_LANDMARKER_PATH):
+        os.makedirs(MODEL_DIR, exist_ok=True)
+        print("Downloading Mediapipe face_landmarker model...")
+        urllib.request.urlretrieve(FACE_LANDMARKER_URL, FACE_LANDMARKER_PATH)
+    return FACE_LANDMARKER_PATH
+
+def create_face_landmarker(num_faces: int = 2):
+    """Build a Mediapipe FaceLandmarker for still-image inference."""
+    ensure_face_landmarker_model()
+    options = _mp_vision.FaceLandmarkerOptions(
+        base_options=_mp_tasks.BaseOptions(model_asset_path=FACE_LANDMARKER_PATH),
+        num_faces=num_faces,
+        running_mode=_mp_vision.RunningMode.IMAGE,
+    )
+    return _mp_vision.FaceLandmarker.create_from_options(options)
+
+# Bold font for drawtext title bar — pick first one that exists for current OS.
+def _find_font_bold():
+    candidates = [
+        "C:/Windows/Fonts/arialbd.ttf",          # Windows
+        "C:/Windows/Fonts/seguibl.ttf",          # Windows (Segoe UI Black)
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",  # Ubuntu/Debian
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/Library/Fonts/Arial Bold.ttf",         # macOS
+    ]
+    for p in candidates:
+        if os.path.exists(p):
+            return p
+    return ""
+
+FONT_BOLD = _find_font_bold()
+# Pre-escaped form for embedding inside FFmpeg drawtext `fontfile=` parameter.
+# Colons separate filter params, so a Windows path like "C:/..." must have its
+# drive-letter colon escaped. NOTE: escaping alone is NOT enough — the value
+# must ALSO be single-quoted at the use site (fontfile='{font}'), otherwise the
+# filtergraph parser still splits on the colon and the title/caption burn fails.
+FONT_BOLD_FF = (FONT_BOLD.replace("\\", "/").replace(":", "\\:") if FONT_BOLD else "")
+
+TMP_DIR = tempfile.gettempdir()
+
+
+# ── Hardware Video Encoder Selection ──────────────────────────────────────────
+# Prefer NVIDIA NVENC (h264_nvenc) when both the GPU and an NVENC-enabled FFmpeg
+# are present — roughly 3-5x faster than CPU libx264 for our transcode steps.
+# Falls back to libx264 transparently otherwise. Detected once at import.
+def _detect_nvenc() -> bool:
+    try:
+        r = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-encoders"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+        )
+        if "h264_nvenc" not in (r.stdout or ""):
+            return False
+        # Encoder is listed; confirm it actually initialises (driver/session can
+        # still fail). Probe with a realistic size — NVENC rejects very small
+        # frames (e.g. 64x64 → "Invalid argument"), so use 256x144.
+        probe = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-y", "-f", "lavfi",
+             "-i", "color=c=black:s=256x144:d=0.2:r=10",
+             "-c:v", "h264_nvenc", "-frames:v", "3", "-f", "null", "-"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+        return probe.returncode == 0
+    except Exception:
+        return False
+
+USE_NVENC = _detect_nvenc()
+print(f"[reframe] Video encoder: {'h264_nvenc (GPU)' if USE_NVENC else 'libx264 (CPU)'}")
+
+def venc(cq: int = 23) -> list:
+    """FFmpeg video-encoder args. NVENC when available, else libx264.
+    `cq` is the quality target (lower = better, ~18-28 sensible)."""
+    if USE_NVENC:
+        return ["-c:v", "h264_nvenc", "-preset", "p4",
+                "-rc", "vbr", "-cq", str(cq), "-b:v", "0"]
+    return ["-c:v", "libx264", "-preset", "veryfast", "-crf", str(cq)]
 
 
 # ── Face Detector Helpers ─────────────────────────────────────────────────────
@@ -47,6 +136,57 @@ def detect_faces(net, frame, threshold=0.5):
             x1, y1, x2, y2 = box.astype(int)
             faces.append(((x1 + x2) // 2, (y1 + y2) // 2))
     return faces
+
+
+def detect_faces_and_lips(net, mesh, frame, threshold=0.5):
+    """
+    Returns list of dicts sorted by x-center:
+        [{'cx': int, 'cy': int, 'mouth': float}, ...]
+    `mouth` is the lip-open ratio (~0 closed, ~0.05+ talking), normalised by
+    face height so it is roughly invariant to subject distance from camera.
+    Combines OpenCV DNN bounding-box detection with Mediapipe FaceMesh
+    landmarks; matches landmark sets to DNN boxes by nose-tip proximity.
+    """
+    h, w = frame.shape[:2]
+    boxes = detect_faces(net, frame, threshold)
+    if not boxes:
+        return []
+
+    landmark_sets = []
+    try:
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+        result = mesh.detect(mp_image)
+        landmark_sets = result.face_landmarks or []
+    except Exception:
+        landmark_sets = []
+
+    enriched = []
+    for cx, cy in boxes:
+        mouth = 0.0
+        if landmark_sets:
+            best_lm = None
+            best_dist = float("inf")
+            for lm_set in landmark_sets:
+                nose = lm_set[1]  # nose tip
+                lcx, lcy = nose.x * w, nose.y * h
+                d = (lcx - cx) ** 2 + (lcy - cy) ** 2
+                if d < best_dist:
+                    best_dist = d
+                    best_lm = lm_set
+            if best_lm is not None:
+                upper  = best_lm[13]    # inner upper lip
+                lower  = best_lm[14]    # inner lower lip
+                top    = best_lm[10]    # forehead
+                bottom = best_lm[152]   # chin
+                lip_gap = abs(upper.y - lower.y)
+                face_h  = abs(top.y - bottom.y)
+                if face_h > 0.01:
+                    mouth = float(lip_gap / face_h)
+        enriched.append({"cx": int(cx), "cy": int(cy), "mouth": mouth})
+
+    enriched.sort(key=lambda d: d["cx"])
+    return enriched
 
 def safe_subprocess_run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check_cancelled=None, register_proc=None, unregister_proc=None):
     if check_cancelled and check_cancelled():
@@ -139,7 +279,9 @@ def build_title_vf(title: str, hook_label: str = "",
     # Cap at 3 lines maximum
     title_lines = title_lines[:3]
 
-    font = FONT_BOLD
+    # Use the pre-escaped form so Windows drive-letter colons survive FFmpeg
+    # drawtext parameter parsing.
+    font = FONT_BOLD_FF or FONT_BOLD
     LINE_H   = FONTSIZE + 10  # vertical spacing between text lines
 
     # Bar height: accommodate all title lines + optional label row + padding
@@ -168,7 +310,7 @@ def build_title_vf(title: str, hook_label: str = "",
     for i, line in enumerate(title_lines):
         line_y = title_y_start + i * LINE_H
         parts.append(
-            f"drawtext=fontfile={font}"
+            f"drawtext=fontfile='{font}'"
             f":text='{line}'"
             f":fontsize={FONTSIZE}:fontcolor=0xFFE600"
             f":x=(w-text_w)/2:y={line_y}"
@@ -180,7 +322,7 @@ def build_title_vf(title: str, hook_label: str = "",
         if label_safe:
             label_y = title_y_start + title_block_h + 4
             parts.append(
-                f"drawtext=fontfile={font}"
+                f"drawtext=fontfile='{font}'"
                 f":text='{label_safe}'"
                 f":fontsize=24:fontcolor=0xFFFFFF@0.85"
                 f":x=(w-text_w)/2:y={label_y}"
@@ -194,15 +336,18 @@ def build_title_vf(title: str, hook_label: str = "",
 
 def generate_karaoke_ass(words, clip_start_sec, output_path,
                           video_width=720, video_height=1280,
-                          clip_duration=60.0):
+                          clip_duration=60.0, style="word"):
     """
-    Build an ASS subtitle file with tight word-level sync.
-    Each word appears highlighted in yellow exactly at its spoken timestamp,
-    while the surrounding context words (same group) are shown in white.
-    groups: max 3 words per line, max 1.5 s per group — for tight sync.
-    words: list of {word, start, end} with absolute timestamps.
-    clip_start_sec is subtracted to make timestamps relative.
+    Build an ASS subtitle file with tight word-level sync. `style` picks the look:
+      • "word"    — ONE big word at a time, all-caps, yellow, pop-in scale anim
+                    (classic TikTok/Hormozi look). Default.
+      • "hype"    — like "word" but the accent colour cycles white→yellow→green.
+      • "karaoke" — 3-word lines, the spoken word highlighted yellow & bigger.
+    words: list of {word, start, end} with absolute timestamps; clip_start_sec is
+    subtracted to make them relative.
     """
+    style = (style or "word").lower()
+
     rel = []
     for w in words:
         rs   = w["start"] - clip_start_sec
@@ -219,18 +364,6 @@ def generate_karaoke_ass(words, clip_start_sec, output_path,
     if not rel:
         return None
 
-    # ── Group into display lines (max 3 words or 1.5 s window) ───────────────
-    # Tighter grouping = captions more closely follow spoken words
-    MAX_W, MAX_S = 3, 1.5
-    groups, cur = [], []
-    for w in rel:
-        if cur and (len(cur) >= MAX_W or w["start"] - cur[0]["start"] > MAX_S):
-            groups.append(cur)
-            cur = []
-        cur.append(w)
-    if cur:
-        groups.append(cur)
-
     def ts(t):
         t = max(0.0, t)
         h  = int(t // 3600)
@@ -238,70 +371,94 @@ def generate_karaoke_ass(words, clip_start_sec, output_path,
         sc = t % 60
         return f"{h}:{m:02d}:{sc:05.2f}"
 
-    fs   = 58   # slightly smaller so text doesn't overflow width
-    fs_h = fs + 8  # highlighted word stands out more
-    mv   = int(video_height * 0.08)  # margin from bottom
-
-    COL_WHITE  = r"&H00FFFFFF&"
-    COL_YELLOW = r"&H0000FFFF&"
-    COL_OUTLINE= r"&H00000000&"
+    COL_WHITE   = r"&H00FFFFFF&"
+    COL_YELLOW  = r"&H0000FFFF&"   # ASS is &H00BBGGRR
+    COL_GREEN   = r"&H0000FF00&"
+    COL_OUTLINE = r"&H00000000&"
     FONT = "Liberation Sans"
 
-    header = (
-        "[Script Info]\n"
-        "ScriptType: v4.00+\n"
-        "WrapStyle: 2\n"   # soft-wrap so long lines don't overflow
-        "ScaledBorderAndShadow: yes\n"
-        f"PlayResX: {video_width}\n"
-        f"PlayResY: {video_height}\n\n"
-        "[V4+ Styles]\n"
-        "Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,"
-        "OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,"
-        "ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,"
-        "Alignment,MarginL,MarginR,MarginV,Encoding\n"
-        f"Style: Default,{FONT},{fs},{COL_WHITE},{COL_WHITE},"
-        f"{COL_OUTLINE},&HAA000000,"
-        f"-1,0,0,0,100,100,1.5,0,1,5,0,"
-        f"2,40,40,{mv},1\n\n"
-        "[Events]\n"
-        "Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text\n"
-    )
+    def header(fs, outline, shadow, align, mv, primary):
+        return (
+            "[Script Info]\n"
+            "ScriptType: v4.00+\n"
+            "WrapStyle: 2\n"
+            "ScaledBorderAndShadow: yes\n"
+            f"PlayResX: {video_width}\n"
+            f"PlayResY: {video_height}\n\n"
+            "[V4+ Styles]\n"
+            "Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,"
+            "OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,"
+            "ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,"
+            "Alignment,MarginL,MarginR,MarginV,Encoding\n"
+            f"Style: Default,{FONT},{fs},{primary},{COL_WHITE},"
+            f"{COL_OUTLINE},&H64000000,"
+            f"-1,0,0,0,100,100,1.5,0,1,{outline},{shadow},"
+            f"{align},40,40,{mv},1\n\n"
+            "[Events]\n"
+            "Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text\n"
+        )
 
     events = []
-    for group in groups:
-        # Group display window: from first word start to last word end
-        group_start = group[0]["start"]
-        group_end   = group[-1]["end"]
 
-        for ai, aw in enumerate(group):
-            # Each word's dialogue event spans only that word's exact timestamp
-            # so the highlight tracks speech precisely
-            word_start = aw["start"]
-            word_end   = aw["end"]
+    if style == "karaoke":
+        # ── Legacy 3-word karaoke: highlighted word yellow + bigger ──────────
+        fs, fs_h = 58, 66
+        mv = int(video_height * 0.08)
+        head = header(fs, 5, 0, 2, mv, COL_WHITE)
 
-            parts = []
-            for i, w in enumerate(group):
-                if i == ai:
-                    # Highlighted word: bigger + yellow
-                    parts.append(
-                        r"{\c" + COL_YELLOW + r"\fs" + str(fs_h) + r"}"
-                        + w["word"]
-                        + r"{\c" + COL_WHITE + r"\fs" + str(fs) + r"}"
-                    )
-                else:
-                    parts.append(w["word"])
+        MAX_W, MAX_S = 3, 1.5
+        groups, cur = [], []
+        for w in rel:
+            if cur and (len(cur) >= MAX_W or w["start"] - cur[0]["start"] > MAX_S):
+                groups.append(cur); cur = []
+            cur.append(w)
+        if cur:
+            groups.append(cur)
 
-            text = " ".join(parts)
-            events.append(
-                f"Dialogue: 0,{ts(word_start)},{ts(word_end)},"
-                f"Default,,0,0,0,,{text}"
-            )
+        for group in groups:
+            group_end = group[-1]["end"]
+            for ai, aw in enumerate(group):
+                word_start = aw["start"]
+                word_end = group[ai + 1]["start"] if ai + 1 < len(group) else group_end
+                if word_end - word_start < 0.06:
+                    word_end = word_start + 0.06
+                parts = []
+                for i, w in enumerate(group):
+                    if i == ai:
+                        parts.append(r"{\c" + COL_YELLOW + r"\fs" + str(fs_h) + r"}"
+                                     + w["word"] + r"{\c" + COL_WHITE + r"\fs" + str(fs) + r"}")
+                    else:
+                        parts.append(w["word"])
+                events.append(f"Dialogue: 0,{ts(word_start)},{ts(word_end)},"
+                              f"Default,,0,0,0,,{' '.join(parts)}")
+    else:
+        # ── "word" / "hype": one big all-caps word at a time, pop-in ─────────
+        fs = max(60, int(video_height * 0.064))  # ~82 at 1280
+        mv = int(video_height * 0.24)            # sit in the lower third
+        primary = COL_WHITE if style == "hype" else COL_YELLOW
+        head = header(fs, 7, 3, 2, mv, primary)
+
+        MAX_HOLD = 1.2  # don't let a word linger across long pauses
+        for i, w in enumerate(rel):
+            ws = w["start"]
+            we = rel[i + 1]["start"] if i + 1 < len(rel) else w["end"]
+            if we - ws < 0.06:
+                we = ws + 0.06
+            if we - ws > MAX_HOLD:
+                we = ws + MAX_HOLD
+            word = w["word"].upper()
+            color = ""
+            if style == "hype":
+                color = r"\c" + [COL_WHITE, COL_YELLOW, COL_GREEN][i % 3]
+            # pop-in: scale 80%→100% over 100ms
+            tag = r"{\fscx80\fscy80\t(0,100,\fscx100\fscy100)" + color + "}"
+            events.append(f"Dialogue: 0,{ts(ws)},{ts(we)},Default,,0,0,0,,{tag}{word}")
 
     if not events:
         return None
 
     with open(output_path, "w", encoding="utf-8") as f:
-        f.write(header + "\n".join(events) + "\n")
+        f.write(head + "\n".join(events) + "\n")
 
     return output_path
 
@@ -322,7 +479,7 @@ def build_frozen_intro(reframed_path: str, hook_audio_path: str,
     hook_dur = get_audio_duration(hook_audio_path, check_cancelled, register_proc, unregister_proc)
 
     # Extract a still frame ~2 s into the reframed clip
-    still = f"/tmp/still_{job_id}.jpg"
+    still = os.path.join(TMP_DIR, f"still_{job_id}.jpg")
     safe_subprocess_run([
         "ffmpeg", "-y",
         "-ss", "2", "-i", reframed_path,
@@ -341,7 +498,7 @@ def build_frozen_intro(reframed_path: str, hook_audio_path: str,
     if not os.path.exists(still):
         return None, 0.0
 
-    intro_seg = f"/tmp/intro_{job_id}.mp4"
+    intro_seg = os.path.join(TMP_DIR, f"intro_{job_id}.mp4")
 
     # Build drawtext overlays for the frozen frame
     title_vf = build_title_vf(clip_title, hook_label=clip_intro, target_width=tw, target_height=th)
@@ -363,7 +520,7 @@ def build_frozen_intro(reframed_path: str, hook_audio_path: str,
             "-filter_complex", full_vf,
             "-map", "[v]", "-map", "1:a",
             "-t", str(hook_dur + 0.35),          # slight tail after audio ends
-            "-c:v", "libx264", "-crf", "22", "-preset", "ultrafast",
+            *venc(22),
             "-c:a", "aac", "-ar", "44100", "-ac", "2", "-shortest",
             intro_seg
         ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -392,7 +549,7 @@ def build_frozen_outro(reframed_path: str, outro_audio_path: str,
     """
     outro_dur = get_audio_duration(outro_audio_path, check_cancelled, register_proc, unregister_proc)
 
-    still = f"/tmp/outro_still_{job_id}.jpg"
+    still = os.path.join(TMP_DIR, f"outro_still_{job_id}.jpg")
     # Extract last frame of the reframed path
     safe_subprocess_run([
         "ffmpeg", "-y",
@@ -412,7 +569,7 @@ def build_frozen_outro(reframed_path: str, outro_audio_path: str,
     if not os.path.exists(still):
         return None, 0.0
 
-    outro_seg = f"/tmp/outro_{job_id}.mp4"
+    outro_seg = os.path.join(TMP_DIR, f"outro_{job_id}.mp4")
 
     # Build drawtext overlays for the outro frame
     title_vf = build_title_vf(clip_title, hook_label="SUMMARY & CONTEXT", target_width=tw, target_height=th)
@@ -434,7 +591,7 @@ def build_frozen_outro(reframed_path: str, outro_audio_path: str,
             "-filter_complex", full_vf,
             "-map", "[v]", "-map", "1:a",
             "-t", str(outro_dur + 0.35),
-            "-c:v", "libx264", "-crf", "22", "-preset", "ultrafast",
+            *venc(22),
             "-c:a", "aac", "-ar", "44100", "-ac", "2", "-shortest",
             outro_seg
         ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -455,10 +612,11 @@ def reframe_video_clip(input_path, output_path, start_sec, end_sec,
                         target_width=720, target_height=1280,
                         intro_audio_path=None, outro_audio_path=None,
                         subtitle_words=None, clip_title=None, clip_intro=None,
+                        caption_style="word", punch_zoom=True,
                         check_cancelled=None, register_proc=None, unregister_proc=None):
     job_id  = str(uuid.uuid4())[:8]
-    tmp     = lambda name: f"/tmp/{name}_{job_id}.mp4"
-    tmp_ass = f"/tmp/subs_{job_id}.ass"
+    tmp     = lambda name: os.path.join(TMP_DIR, f"{name}_{job_id}.mp4")
+    tmp_ass = os.path.join(TMP_DIR, f"subs_{job_id}.ass")
 
     tw, th = target_width, target_height
     if tw % 2: tw += 1
@@ -473,7 +631,7 @@ def reframe_video_clip(input_path, output_path, start_sec, end_sec,
         "ffmpeg", "-y",
         "-ss", str(start_sec), "-to", str(end_sec),
         "-i", input_path,
-        "-c:v", "libx264", "-crf", "23", "-c:a", "aac",
+        *venc(23), "-c:a", "aac",
         raw_clip
     ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
        check_cancelled=check_cancelled, register_proc=register_proc, unregister_proc=unregister_proc)
@@ -491,9 +649,13 @@ def reframe_video_clip(input_path, output_path, start_sec, end_sec,
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
 
     cw  = min(int(h * 9 / 16), w); cw  += cw  % 2
-    cwd = min(int(h * 9 / 8),  w); cwd += cwd % 2
 
     net = load_face_net()
+
+    # Mediapipe FaceLandmarker (Tasks API) — used for lip-movement detection
+    # so we can identify the active speaker per frame. Created per-call so it
+    # is not shared across threads.
+    face_mesh = create_face_landmarker(num_faces=2)
 
     # ── 3. Pipe reframed frames → FFmpeg ─────────────────────────────────────
     proc = subprocess.Popen([
@@ -503,7 +665,7 @@ def reframe_video_clip(input_path, output_path, start_sec, end_sec,
         "-i", "-",
         "-i", raw_clip,
         "-map", "0:v", "-map", "1:a?",
-        "-c:v", "libx264", "-crf", "22", "-preset", "ultrafast",
+        *venc(22),
         "-c:a", "aac", "-ar", "44100", "-ac", "2", "-pix_fmt", "yuv420p", "-shortest",
         reframed
     ], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -511,43 +673,71 @@ def reframe_video_clip(input_path, output_path, start_sec, end_sec,
     if register_proc:
         register_proc(proc)
 
-    # Single-person tracking state
+    # ── Tracking state ───────────────────────────────────────────────────────
+    # Single-speaker zoom smoothing
     sx = w / 2
-    A  = 0.08   # smoothing factor for single-speaker mode
+    A  = 0.08
 
-    # Split-screen tracking state
-    # sx1/sy1 = speaker 1 (top), sx2/sy2 = speaker 2 (bottom)
+    # L/R split panel smoothing (sx1/sy1 = left panel, sx2/sy2 = right panel)
     sx1, sy1 = w / 3,     h / 2
     sx2, sy2 = 2 * w / 3, h / 2
-    AD     = 0.07    # smoothing for split-screen face tracking
-    SPLIT  = 0.18    # min horizontal separation to trigger split (18% of w)
+    AD = 0.07
+    SPLIT_SEP = 0.18    # min horizontal separation (% of w) before two faces qualify
 
-    # Speaker identity persistence: once assigned, top speaker stays top.
-    # speaker_order[0] = face index for top, speaker_order[1] = index for bottom
-    speaker_order = None
+    # Per-face rolling lip-open history (last ~0.25s @ 30fps)
+    LIP_WIN = 8
+    lip_history = [deque(maxlen=LIP_WIN), deque(maxlen=LIP_WIN)]
 
-    last_faces, fi = [], 0
+    # Active-speaker change tracking over a rolling 3-second window
+    SPEAKER_WIN = max(int(fps * 3), 60)
+    speaker_history = deque(maxlen=SPEAKER_WIN)
 
-    # Pre-compute crop dimensions for each mode
-    half_h = th // 2
-    # For split-screen each half output is tw × half_h.
-    # Source crop must have same aspect ratio: crop_w / crop_h = tw / half_h.
-    # Use 80% of frame height so there is some headroom around each face.
-    split_crop_h = int(h * 0.80)
-    split_crop_w = int(split_crop_h * tw / half_h)
-    split_crop_h = min(split_crop_h, h)
-    split_crop_w = min(split_crop_w, w)
-    if split_crop_h % 2: split_crop_h -= 1
-    if split_crop_w % 2: split_crop_w -= 1
+    # Intense-conversation hysteresis to avoid mode flicker
+    intense_mode = False
+    mode_hold = 0
+    MODE_MIN_HOLD = max(int(fps * 0.6), 15)   # ≥0.6s before mode can flip again
+    INTENSE_IN  = 4    # ≥ this many speaker swaps in 3s ⇒ enter L/R split
+    INTENSE_OUT = 1    # ≤ this many ⇒ leave L/R split back to single-speaker
 
-    def _crop_face(frame, cx, cy, crop_w, crop_h):
-        """Crop a region centred on (cx, cy) with given dimensions."""
+    # Pre-compute L/R panel + source crop geometry
+    half_w = tw // 2
+    half_w -= half_w % 2
+    split_panel_w = half_w
+    split_panel_h = th
+    # Match source-crop aspect to output panel aspect so face isn't stretched
+    src_crop_h = int(h * 0.92)
+    src_crop_w = int(src_crop_h * split_panel_w / max(split_panel_h, 1))
+    if src_crop_h % 2: src_crop_h -= 1
+    if src_crop_w % 2: src_crop_w -= 1
+    src_crop_h = max(2, min(src_crop_h, h))
+    src_crop_w = max(2, min(src_crop_w, w))
+
+    def _crop_around(frame_, cx, cy, crop_w, crop_h, head_top_ratio=0.35):
         x0 = max(0, min(w - crop_w, int(cx - crop_w / 2)))
-        # Place face at ~35% from top of crop (gives natural head-room)
-        y0 = max(0, min(h - crop_h, int(cy - crop_h * 0.35)))
-        return frame[y0:y0 + crop_h, x0:x0 + crop_w]
+        y0 = max(0, min(h - crop_h, int(cy - crop_h * head_top_ratio)))
+        return frame_[y0:y0 + crop_h, x0:x0 + crop_w]
 
-    print(f"[{job_id}] Processing frames with OpenCV DNN face detector...")
+    # ── Punch-in zoom triggers (subtle energy at phrase starts) ──────────────
+    # Trigger on the first word and any word after a pause > 0.45s (a natural
+    # new phrase), throttled to ≥2.2s apart. Each trigger snaps the zoom in,
+    # then it eases back to 1.0 — a quick "punch" that adds motion/retention.
+    punch_frames = set()
+    if punch_zoom and subtitle_words:
+        rel_starts = sorted(max(0.0, sw["start"] - start_sec) for sw in subtitle_words)
+        MIN_GAP, last_t, prev = 2.2, -999.0, None
+        for t in rel_starts:
+            phrase_start = (prev is None) or (t - prev > 0.45)
+            if phrase_start and (t - last_t) >= MIN_GAP:
+                punch_frames.add(int(t * fps))
+                last_t = t
+            prev = t
+    zoom = 1.0
+    PUNCH_Z   = 1.12   # how far each punch zooms in
+    ZOOM_EASE = 0.12   # how fast it settles back to 1.0
+
+    last_faces_data, fi = [], 0
+
+    print(f"[{job_id}] Processing frames (DNN faces + MP lip tracking, dynamic L/R split)...")
     try:
         while cap.isOpened():
             if check_cancelled and check_cancelled():
@@ -555,51 +745,100 @@ def reframe_video_clip(input_path, output_path, start_sec, end_sec,
             ret, frame = cap.read()
             if not ret:
                 break
+
+            # Re-detect every 3rd frame to amortise cost
             if fi % 3 == 0:
-                last_faces = detect_faces(net, frame)
+                last_faces_data = detect_faces_and_lips(net, face_mesh, frame)
             fi += 1
 
-            dets = sorted(last_faces, key=lambda d: d[0])
-            # Trigger split only when two faces are horizontally well separated
-            do_split = (len(dets) >= 2 and
-                        abs(dets[0][0] - dets[1][0]) > w * SPLIT)
+            two_faces_separated = (
+                len(last_faces_data) >= 2 and
+                abs(last_faces_data[0]["cx"] - last_faces_data[1]["cx"]) > w * SPLIT_SEP
+            )
 
-            if do_split:
-                # Assign speaker identities consistently:
-                # whichever face is further LEFT is always speaker 1 (top).
-                if speaker_order is None:
-                    speaker_order = [0, 1]  # left face = top, right face = bottom
+            if two_faces_separated:
+                left_face  = last_faces_data[0]
+                right_face = last_faces_data[1]
 
-                i1, i2 = speaker_order
-                # Guard against fewer detections than expected
-                if i1 >= len(dets): i1 = 0
-                if i2 >= len(dets): i2 = min(1, len(dets) - 1)
+                lip_history[0].append(left_face["mouth"])
+                lip_history[1].append(right_face["mouth"])
 
-                # Smooth face positions independently
-                sx1 = AD * dets[i1][0] + (1 - AD) * sx1
-                sy1 = AD * dets[i1][1] + (1 - AD) * sy1
-                sx2 = AD * dets[i2][0] + (1 - AD) * sx2
-                sy2 = AD * dets[i2][1] + (1 - AD) * sy2
+                avg_l = sum(lip_history[0]) / len(lip_history[0]) if lip_history[0] else 0.0
+                avg_r = sum(lip_history[1]) / len(lip_history[1]) if lip_history[1] else 0.0
 
-                # Crop a tight 9:8 region around each face
-                top_crop    = _crop_face(frame, sx1, sy1, split_crop_w, split_crop_h)
-                bottom_crop = _crop_face(frame, sx2, sy2, split_crop_w, split_crop_h)
+                # Don't toggle on silence — both mouths closed = keep last active
+                if max(avg_l, avg_r) < 0.012:
+                    active = speaker_history[-1] if speaker_history else 0
+                else:
+                    active = 0 if avg_l > avg_r else 1
+                speaker_history.append(active)
 
-                top_half    = cv2.resize(top_crop,    (tw, half_h))
-                bottom_half = cv2.resize(bottom_crop, (tw, half_h))
+                # Count speaker swaps in the rolling window
+                changes = 0
+                for i in range(1, len(speaker_history)):
+                    if speaker_history[i] != speaker_history[i - 1]:
+                        changes += 1
 
-                # Thin cyan divider line so the split looks intentional
-                top_half[-2:, :] = (30, 200, 255)   # BGR: cyan
-
-                final = np.vstack([top_half, bottom_half])
-
+                mode_hold += 1
+                if mode_hold >= MODE_MIN_HOLD:
+                    if not intense_mode and changes >= INTENSE_IN:
+                        intense_mode = True
+                        mode_hold = 0
+                    elif intense_mode and changes <= INTENSE_OUT:
+                        intense_mode = False
+                        mode_hold = 0
             else:
-                # Single-speaker mode: full 9:16 crop
-                speaker_order = None   # reset assignment when split ends
-                fx  = dets[0][0] if dets else w / 2
-                sx  = A * fx + (1 - A) * sx
-                x0  = max(0, min(w - cw, int(sx - cw / 2)))
-                final = cv2.resize(frame[0:h, x0:x0 + cw], (tw, th))
+                # Reset 2-face state when conditions no longer met
+                lip_history[0].clear()
+                lip_history[1].clear()
+                speaker_history.clear()
+                intense_mode = False
+                mode_hold = 0
+
+            # ── Compose output frame ─────────────────────────────────────────
+            if intense_mode and two_faces_separated:
+                sx1 = AD * left_face["cx"]  + (1 - AD) * sx1
+                sy1 = AD * left_face["cy"]  + (1 - AD) * sy1
+                sx2 = AD * right_face["cx"] + (1 - AD) * sx2
+                sy2 = AD * right_face["cy"] + (1 - AD) * sy2
+
+                left_crop  = _crop_around(frame, sx1, sy1, src_crop_w, src_crop_h)
+                right_crop = _crop_around(frame, sx2, sy2, src_crop_w, src_crop_h)
+
+                left_panel  = cv2.resize(left_crop,  (split_panel_w, split_panel_h))
+                right_panel = cv2.resize(right_crop, (split_panel_w, split_panel_h))
+
+                final = np.hstack([left_panel, right_panel])
+                # Vertical cyan divider line so the split reads as intentional
+                if split_panel_w * 2 == tw:
+                    final[:, split_panel_w - 1:split_panel_w + 1] = (30, 200, 255)
+                # Pad horizontally if rounding left an odd column
+                if final.shape[1] != tw:
+                    final = cv2.resize(final, (tw, th))
+            else:
+                # Single-speaker zoom — follow the currently active face if 2 are
+                # visible (non-intense), otherwise the first/dominant face
+                if last_faces_data:
+                    if len(last_faces_data) >= 2 and two_faces_separated:
+                        active = speaker_history[-1] if speaker_history else (
+                            0 if last_faces_data[0]["mouth"] >= last_faces_data[1]["mouth"] else 1
+                        )
+                        target_x = last_faces_data[active]["cx"]
+                    else:
+                        target_x = last_faces_data[0]["cx"]
+                else:
+                    target_x = w / 2
+                sx = A * target_x + (1 - A) * sx
+                # Punch-in: a trigger snaps zoom to PUNCH_Z; it eases back to 1.0.
+                # At zoom=1.0 the crop equals the original (full height, width cw).
+                if fi in punch_frames:
+                    zoom = PUNCH_Z
+                zoom += (1.0 - zoom) * ZOOM_EASE
+                cw_z = max(2, int(cw / zoom)); cw_z -= cw_z % 2
+                ch_z = max(2, int(h  / zoom)); ch_z -= ch_z % 2
+                x0 = max(0, min(w - cw_z, int(sx - cw_z / 2)))
+                y0 = max(0, min(h - ch_z, int((h - ch_z) / 2)))
+                final = cv2.resize(frame[y0:y0 + ch_z, x0:x0 + cw_z], (tw, th))
 
             try:
                 proc.stdin.write(final.tobytes())
@@ -607,6 +846,10 @@ def reframe_video_clip(input_path, output_path, start_sec, end_sec,
                 break
     finally:
         cap.release()
+        try:
+            face_mesh.close()
+        except Exception:
+            pass
         try:
             proc.stdin.close()
         except:
@@ -629,20 +872,24 @@ def reframe_video_clip(input_path, output_path, start_sec, end_sec,
         ass_ok = generate_karaoke_ass(
             subtitle_words, start_sec, tmp_ass,
             video_width=tw, video_height=th,
-            clip_duration=clip_duration
+            clip_duration=clip_duration, style=caption_style
         )
         if ass_ok:
+            # FFmpeg filter paths on Windows need the drive-letter colon escaped
+            # AND the whole path single-quoted, or the filtergraph parser splits
+            # on the colon ("No option name near ..."). Single-quoting is also
+            # harmless on POSIX paths.
             ass_escaped = tmp_ass.replace("\\", "/").replace(":", "\\:")
             # Combine: ASS captions THEN title bar on top (order matters)
             if main_title_vf:
-                vf = f"ass={ass_escaped},{main_title_vf}"
+                vf = f"ass='{ass_escaped}',{main_title_vf}"
             else:
-                vf = f"ass={ass_escaped}"
+                vf = f"ass='{ass_escaped}'"
 
             captioned = tmp("captioned")
             ret = safe_subprocess_run([
                 "ffmpeg", "-y", "-i", current,
-                "-vf", vf, "-c:a", "copy", captioned
+                "-vf", vf, *venc(22), "-c:a", "copy", captioned
             ], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                check_cancelled=check_cancelled, register_proc=register_proc, unregister_proc=unregister_proc)
 
@@ -661,7 +908,7 @@ def reframe_video_clip(input_path, output_path, start_sec, end_sec,
         titled = tmp("titled")
         ret = safe_subprocess_run([
             "ffmpeg", "-y", "-i", current,
-            "-vf", main_title_vf, "-c:a", "copy", titled
+            "-vf", main_title_vf, *venc(22), "-c:a", "copy", titled
         ], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
            check_cancelled=check_cancelled, register_proc=register_proc, unregister_proc=unregister_proc)
         if ret.returncode == 0 and os.path.exists(titled):
@@ -756,7 +1003,7 @@ def reframe_video_clip(input_path, output_path, start_sec, end_sec,
         cmd.extend([
             "-filter_complex", filter_str,
             "-map", "[outv]", "-map", "[outa]",
-            "-c:v", "libx264", "-crf", "22", "-preset", "ultrafast",
+            *venc(22),
             "-c:a", "aac", "-ar", "44100", "-ac", "2",
             combined
         ])
@@ -777,7 +1024,11 @@ def reframe_video_clip(input_path, output_path, start_sec, end_sec,
             print(f"[{job_id}] Intro/Outro prepended/appended successfully ✓")
 
     # ── 7. Move to final output ───────────────────────────────────────────────
-    os.replace(current, output_path)
+    # shutil.move falls back to copy+delete for cross-drive moves (Windows: temp
+    # often lives on C: while project static/ may be on D:).
+    if os.path.exists(output_path):
+        os.remove(output_path)
+    shutil.move(current, output_path)
     if os.path.exists(raw_clip):
         os.remove(raw_clip)
     print(f"[{job_id}] Done → {output_path}")

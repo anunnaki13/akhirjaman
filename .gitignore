@@ -4,5 +4,6 @@ __pycache__/
 keys_config.json
 static/*
 !static/.gitkeep
+voices/
 temp_raw_clip_*.mp4
 .git/

@@ -545,8 +545,17 @@
                     </select>
                 </div>
                 <div class="form-group">
+                    <label for="caption-style">Gaya Caption</label>
+                    <select id="caption-style">
+                        <option value="word" selected>Word Pop — 1 kata besar (viral) ⭐</option>
+                        <option value="hype">Hype — 1 kata, warna gonta-ganti</option>
+                        <option value="karaoke">Karaoke — 3 kata, highlight kuning</option>
+                    </select>
+                </div>
+                <div class="form-group">
                     <label for="tts-engine">TTS Voice Engine</label>
                     <select id="tts-engine">
+                        <option value="piper">Piper TTS (Local, Free, Offline) ⭐</option>
                         <option value="gemini">Gemini TTS (Free Google API)</option>
                         <option value="edge">Edge TTS (Free Microsoft — No API Key)</option>
                         <option value="elevenlabs">ElevenLabs TTS (Paid API)</option>
@@ -611,6 +620,26 @@
                 <!-- Cards dynamically populated here -->
             </div>
         </div>
+
+        <!-- Job History / Cleanup -->
+        <div class="results-section" id="history-section" style="margin-top: 28px;">
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;">
+                <h2 class="results-title" style="margin:0;">🗂️ Riwayat Job</h2>
+                <div style="display:flex; gap:8px;">
+                    <button id="btn-refresh-jobs" type="button"
+                        style="padding:8px 14px; border-radius:10px; border:1px solid #3a3a4a; background:#1e1e2a; color:#cfcfe0; cursor:pointer; font-size:13px;">
+                        ↻ Muat ulang
+                    </button>
+                    <button id="btn-clear-finished" type="button"
+                        style="padding:8px 14px; border-radius:10px; border:1px solid #6b2b3a; background:#2a1620; color:#ff9db0; cursor:pointer; font-size:13px;">
+                        🧹 Hapus yang selesai
+                    </button>
+                </div>
+            </div>
+            <div id="jobs-list" style="margin-top:14px; display:flex; flex-direction:column; gap:8px;">
+                <!-- Job rows populated here -->
+            </div>
+        </div>
     </main>
 
     <script>
@@ -625,6 +654,7 @@
         const youtubeCookiesInput = document.getElementById('youtube-cookies');
         const voiceIdSelect = document.getElementById('voice-id');
         const languageSelect = document.getElementById('language');
+        const captionStyleSelect = document.getElementById('caption-style');
         const progressContainer = document.getElementById('progress-container');
         const progressState = document.getElementById('progress-state');
         const progressFill = document.getElementById('progress-fill');
@@ -669,6 +699,15 @@
             { value: "en-US-BrianNeural", text: "Brian (English US Deep Male) 🇺🇸" }
         ];
 
+        const piperVoices = [
+            { value: "id_ID-news_tts-medium", text: "Indonesian Neural TTS 🇮🇩 ⭐" },
+            { value: "en_US-lessac-medium", text: "Lessac (English US Female) 🇺🇸" },
+            { value: "en_US-amy-medium",    text: "Amy (English US Female) 🇺🇸" },
+            { value: "en_US-ryan-medium",   text: "Ryan (English US Male) 🇺🇸" },
+            { value: "en_US-bryce-medium",  text: "Bryce (English US Male) 🇺🇸" },
+            { value: "en_GB-alan-medium",   text: "Alan (English UK Male) 🇬🇧" }
+        ];
+
         function updateVoices() {
             const engine = ttsEngineSelect.value;
             let voices = geminiVoices;
@@ -676,6 +715,8 @@
                 voices = elevenVoices;
             } else if (engine === 'edge') {
                 voices = edgeVoices;
+            } else if (engine === 'piper') {
+                voices = piperVoices;
             }
             const currentVal = voiceIdSelect.value;
             
@@ -706,6 +747,7 @@
                     if (data.elevenlabs_api_key) elevenlabsKeyInput.value = data.elevenlabs_api_key;
                     if (data.youtube_cookies) youtubeCookiesInput.value = data.youtube_cookies;
                     if (data.language) languageSelect.value = data.language;
+                    if (data.caption_style) captionStyleSelect.value = data.caption_style;
                     if (data.tts_engine) ttsEngineSelect.value = data.tts_engine;
                     updateVoices();
                     if (data.voice_id) voiceIdSelect.value = data.voice_id;
@@ -715,6 +757,94 @@
             }
         }
         fetchSavedKeys();
+
+        // ── Job History / Cleanup ──────────────────────────────────────────
+        const jobsList = document.getElementById('jobs-list');
+        const btnRefreshJobs = document.getElementById('btn-refresh-jobs');
+        const btnClearFinished = document.getElementById('btn-clear-finished');
+
+        const FINISHED = ['Completed', 'Failed', 'Cancelled'];
+
+        function jobStatusColor(status) {
+            if (status === 'Completed') return '#34d399';
+            if (status === 'Failed') return '#f87171';
+            if (status === 'Cancelled') return '#9ca3af';
+            if (status === 'WaitingForSelection') return '#fbbf24';
+            return '#60a5fa';
+        }
+
+        async function loadJobs() {
+            try {
+                const res = await fetch('/jobs');
+                if (!res.ok) return;
+                const data = await res.json();
+                renderJobs(data.jobs || []);
+            } catch (err) {
+                console.error('Failed to load jobs', err);
+            }
+        }
+
+        function renderJobs(jobs) {
+            jobsList.innerHTML = '';
+            if (!jobs.length) {
+                jobsList.innerHTML = '<div style="color:#888; font-size:13px;">Belum ada job tersimpan.</div>';
+                return;
+            }
+            jobs.forEach(job => {
+                const row = document.createElement('div');
+                row.style.cssText = 'display:flex; align-items:center; justify-content:space-between; gap:12px; padding:10px 14px; border:1px solid #2c2c3a; border-radius:10px; background:#16161f;';
+                const label = job.title ? escapeHtml(job.title) : '(tanpa judul)';
+                const meta = job.status === 'Completed'
+                    ? `${job.num_clips} klip`
+                    : (job.status === 'WaitingForSelection' ? `${job.num_candidates} kandidat` : `${job.progress}%`);
+                row.innerHTML = `
+                    <div style="min-width:0;">
+                        <div style="font-size:14px; color:#e8e8f0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${label}</div>
+                        <div style="font-size:12px; color:#888; margin-top:2px;">
+                            <span style="color:${jobStatusColor(job.status)}; font-weight:600;">${escapeHtml(job.status)}</span>
+                            · ${meta} · <span style="font-family:monospace;">${job.task_id.slice(0, 8)}</span>
+                        </div>
+                    </div>
+                    <button type="button" data-id="${job.task_id}"
+                        style="flex-shrink:0; padding:7px 12px; border-radius:9px; border:1px solid #6b2b3a; background:#2a1620; color:#ff9db0; cursor:pointer; font-size:13px;">
+                        🗑️ Hapus
+                    </button>`;
+                row.querySelector('button').addEventListener('click', () => deleteJob(job.task_id, label));
+                jobsList.appendChild(row);
+            });
+        }
+
+        async function deleteJob(taskId, label) {
+            if (!confirm(`Hapus job "${label}"? File klip & datanya akan dihapus permanen.`)) return;
+            try {
+                const res = await fetch(`/delete/${taskId}`, { method: 'POST' });
+                if (!res.ok) { alert('Gagal menghapus job.'); return; }
+                await loadJobs();
+            } catch (err) {
+                alert('Error menghapus job: ' + err.message);
+            }
+        }
+
+        async function clearFinishedJobs() {
+            try {
+                const res = await fetch('/jobs');
+                if (!res.ok) return;
+                const data = await res.json();
+                const finished = (data.jobs || []).filter(j => FINISHED.includes(j.status));
+                if (!finished.length) { alert('Tidak ada job selesai untuk dihapus.'); return; }
+                if (!confirm(`Hapus ${finished.length} job yang sudah selesai/gagal/batal?`)) return;
+                for (const j of finished) {
+                    await fetch(`/delete/${j.task_id}`, { method: 'POST' });
+                }
+                await loadJobs();
+            } catch (err) {
+                alert('Error: ' + err.message);
+            }
+        }
+
+        btnRefreshJobs.addEventListener('click', loadJobs);
+        btnClearFinished.addEventListener('click', clearFinishedJobs);
+        loadJobs();
 
         function addLog(message) {
             const time = new Date().toLocaleTimeString();
@@ -789,7 +919,8 @@
                         youtube_cookies: cookiesText,
                         tts_engine: engine,
                         voice_id: voice,
-                        language: lang
+                        language: lang,
+                        caption_style: captionStyleSelect.value
                     })
                 });
 
@@ -852,19 +983,23 @@
                     btnRenderSelected.disabled = false;
                     btnRenderSelected.textContent = "Render Selected Clips";
                     displayCandidates(taskId, data.candidates);
+                    loadJobs();
                 } else if (data.status === "Completed") {
                     addLog("All tasks completed! Rendering clips...");
                     eventSource.close();
                     displayClips(data.results);
                     resetSubmitButton();
+                    loadJobs();
                 } else if (data.status === "Failed") {
                     addLog("Task failed. Please check logs.");
                     eventSource.close();
                     resetSubmitButton();
+                    loadJobs();
                 } else if (data.status === "Cancelled") {
                     addLog("Task was cancelled by the user.");
                     eventSource.close();
                     resetSubmitButton();
+                    loadJobs();
                 }
             };
 
@@ -912,8 +1047,8 @@
                         </div>
                         <p style="font-size: 13px; color: var(--text-muted); margin-bottom: 8px;"><strong>Reason for Virality:</strong> ${escapeHtml(c.description)}</p>
                         <div style="background: rgba(255, 255, 255, 0.015); border-left: 3px solid var(--secondary); padding: 8px 12px; border-radius: 4px; font-size: 12px; color: #ddd; margin-bottom: 4px;">
-                            <div><strong>Intro Title / Hook:</strong> "${escapeHtml(c.title)}"</div>
-                            <div style="margin-top: 4px;"><strong>Outro Script (max 10s):</strong> "${escapeHtml(c.hook_script)}"</div>
+                            <div>🎬 <strong>Hook Pembuka (TTS):</strong> "${escapeHtml(c.intro_hook || c.title)}"</div>
+                            <div style="margin-top: 4px;">🏁 <strong>Kesimpulan (TTS, max 10s):</strong> "${escapeHtml(c.hook_script)}"</div>
                         </div>
                     </div>
                 `;
@@ -980,7 +1115,8 @@
                         tts_engine: engine,
                         voice_id: voice,
                         elevenlabs_api_key: elKey,
-                        gemini_api_key: geminiKey
+                        gemini_api_key: geminiKey,
+                        caption_style: captionStyleSelect.value
                     })
                 });
 
